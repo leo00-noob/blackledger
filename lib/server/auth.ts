@@ -54,7 +54,14 @@ export function readCookie(cookieHeader: string | null, name: string): string | 
   if (!cookieHeader) return null;
   for (const part of cookieHeader.split(";")) {
     const [key, ...rest] = part.trim().split("=");
-    if (key === name) return decodeURIComponent(rest.join("="));
+    if (key === name) {
+      try {
+        return decodeURIComponent(rest.join("="));
+      } catch {
+        // Invalid percent encoding must fail closed, not produce a server error.
+        return null;
+      }
+    }
   }
   return null;
 }
@@ -78,5 +85,8 @@ export function sessionCookie(token: string, maxAge = ONE_YEAR_SECONDS): string 
 }
 
 export function unauthorized() {
-  return Response.json({ error: "로그인이 필요합니다." }, { status: 401 });
+  return Response.json(
+    { error: "로그인이 필요합니다." },
+    { status: 401, headers: { "Cache-Control": "no-store" } },
+  );
 }

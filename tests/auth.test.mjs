@@ -28,3 +28,25 @@ test("changing the password invalidates old sessions", async () => {
   assert.equal(await auth.isValidSession(token), false);
   process.env.DASHBOARD_PASSWORD = "correct horse";
 });
+
+test("malformed session cookie fails closed without throwing", async () => {
+  const user = await auth.getApiUser(
+    new Request("http://x/", { headers: { cookie: `${auth.SESSION_COOKIE}=%` } }),
+  );
+  assert.equal(user, null);
+});
+
+test("unauthorized response cannot be cached", () => {
+  const response = auth.unauthorized();
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+});
+
+test("invalid login response cannot be cached", async () => {
+  const login = await import("../app/api/login/route.ts");
+  const response = await login.POST(new Request("http://x/api/login", {
+    method: "POST", body: JSON.stringify({ password: "incorrect" }),
+  }));
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+});

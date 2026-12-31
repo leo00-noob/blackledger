@@ -16,6 +16,7 @@ import {
   type ProviderSnapshot,
 } from "@/lib/portfolio-types";
 import { fetchJson, numberValue } from "@/lib/server/http";
+import { periodReturnPct } from "@/lib/server/portfolio-math";
 
 const FALLBACK_KRW_USD = 1382;
 const STABLES = new Set(["USDT", "USDC", "FDUSD", "BUSD", "DAI", "TUSD", "USDE", "USDS", "USDG", "KRW"]);
@@ -348,7 +349,7 @@ export async function buildPortfolio(userId: string) {
     const start = history.find((point) => new Date(point.at).getTime() >= cutoff) ?? history[0];
     const end = history.at(-1)!;
     if (start === end) return null;
-    return end.returnPct - start.returnPct;
+    return periodReturnPct(start.returnPct, end.returnPct);
   };
 
   return {

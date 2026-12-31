@@ -16,7 +16,10 @@ export async function POST(request: Request) {
   }
 
   if (!password || !(await passwordMatches(password))) {
-    return Response.json({ error: "비밀번호가 올바르지 않습니다." }, { status: 401 });
+    return Response.json(
+      { error: "비밀번호가 올바르지 않습니다." },
+      { status: 401, headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   return Response.json(
