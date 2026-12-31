@@ -106,3 +106,123 @@ test("partial Binance funding response cannot overwrite prior full snapshot", as
   assert.deepEqual(after.snapshots.filter(row=>row.provider==="binance"),binanceBefore);
   assert.equal(after.connections.find(row=>row.provider==="binance").last_synced_at,before.connections.find(row=>row.provider==="binance").last_synced_at);
 });
+
+test("two overlapping successful refreshes can append only one snapshot", async t => {
+  let release;
+  const gate=new Promise(resolve=>{ release=resolve; });
+  let arrived=0;
+  t.mock.method(globalThis,"fetch",async input=>{
+    const url=new URL(String(input));
+    if(url.pathname==="/v1/ticker") return new Response(JSON.stringify([{trade_price:1400}]));
+    if(url.pathname==="/v5/account/info") {
+      if(++arrived===2) release();
+      await gate;
+      return ok({marginMode:"REGULAR_MARGIN"});
+    }
+    if(url.pathname==="/v5/account/wallet-balance") return ok({list:[{accountType:"UNIFIED",totalEquity:"120",coin:[{coin:"USDT",equity:"120",usdValue:"120"}]}]});
+    if(url.pathname==="/v5/position/list") return ok({list:[]});
+    throw Error("unexpected URL");
+  });
+  const before=await state();
+  const responses=await Promise.all([route.POST(request({action:"sync",provider:"bybit"})),route.POST(request({action:"sync",provider:"bybit"}))]);
+  const bodies=await Promise.all(responses.map(response=>response.json()));
+  assert.equal(bodies.filter(body=>body.ok).length,1);
+  assert.match(bodies.find(body=>!body.ok).results[0].error,/다른 연결 작업/);
+  const after=await state();
+  assert.equal(after.snapshots.length,before.snapshots.length+1);
+  assert.equal(after.connections.find(row=>row.provider==="bybit").status,"connected");
+});
+
+test("a late failed refresh cannot overwrite successful newer status", async t => {
+  let fail;
+  const gate=new Promise(resolve=>{ fail=resolve; });
+  let entered;
+  const started=new Promise(resolve=>{ entered=resolve; });
+  let calls=0;
+  t.mock.method(globalThis,"fetch",async input=>{
+    const url=new URL(String(input));
+    if(url.pathname==="/v1/ticker") return new Response(JSON.stringify([{trade_price:1400}]));
+    if(url.pathname==="/v5/account/info") {
+      if(++calls===1) { entered(); await gate; return new Response(JSON.stringify({retCode:10005,retMsg:"permission denied"})); }
+      return ok({marginMode:"REGULAR_MARGIN"});
+    }
+    if(url.pathname==="/v5/account/wallet-balance") return ok({list:[{accountType:"UNIFIED",totalEquity:"130",coin:[{coin:"USDT",equity:"130",usdValue:"130"}]}]});
+    if(url.pathname==="/v5/position/list") return ok({list:[]});
+    throw Error("unexpected URL");
+  });
+  const late=route.POST(request({action:"sync",provider:"bybit"}));
+  await started;
+  const good=await route.POST(request({action:"sync",provider:"bybit"}));
+  assert.equal((await good.json()).ok,true);
+  const goodState=await state();
+  fail();
+  assert.equal((await (await late).json()).ok,false);
+  assert.deepEqual(await state(),goodState);
+});
+
+test("latest valuation includes dormant accounts despite 360+ newer observations and isolates users", async t => {
+  t.mock.method(globalThis,"fetch",async()=>new Response(JSON.stringify([{trade_price:1400}])));
+  const { buildPortfolio }=await import("@/lib/server/portfolio.ts");
+  const db=getDbClient();
+  const initial=await state();
+  const userId=initial.connections[0].user_id;
+  const active=initial.connections.find(row=>row.provider==="bybit");
+  const dormant=initial.connections.find(row=>row.provider==="binance");
+  const base=Date.now()-1000;
+  const payload=initial.snapshots.find(row=>row.provider==="bybit").payload_json;
+  await db.batch(Array.from({length:400},(_,i)=>({sql:"INSERT INTO portfolio_snapshots (id,connection_id,user_id,provider,account_net_usd,external_flow_usd,payload_json,synced_at) VALUES (?,?,?,?,?,?,?,?)",args:[`p3-test-${i}`,active.id,userId,active.provider,131+i,0,payload,new Date(base+i*1000).toISOString()]})),"write");
+  await db.execute({sql:"INSERT INTO connections (id,user_id,provider,label,encrypted_credentials) VALUES ('foreign-conn','foreign-user','bybit','Foreign','fake')",args:[]});
+  await db.execute({sql:"INSERT INTO portfolio_snapshots (id,connection_id,user_id,provider,account_net_usd,payload_json,synced_at) VALUES ('foreign-snap','foreign-conn','foreign-user','bybit',999999,?,?)",args:[payload,new Date(base+999999).toISOString()]});
+  const portfolio=await buildPortfolio(userId);
+  assert.equal(portfolio.accounts.find(row=>row.id===dormant.id).valueKrw,150*1400);
+  assert.equal(portfolio.accounts.find(row=>row.id===active.id).valueKrw,530*1400);
+  assert.equal(portfolio.totalNetWorthKrw,680*1400);
+  assert.equal(portfolio.history.at(-1).valueKrw,portfolio.totalNetWorthKrw);
+  assert.ok(portfolio.historyMeta.observationCount>=400);
+  assert.equal(portfolio.accounts.length,2);
+});
+
+test("capped SQL history seeds dormant accounts, preserves totals, and hides ALL", async t => {
+  t.mock.method(globalThis,"fetch",async()=>new Response(JSON.stringify([{trade_price:1400}])));
+  const { buildPortfolio }=await import("@/lib/server/portfolio.ts");
+  const db=getDbClient();
+  const initial=await state();
+  const active=initial.connections.find(row=>row.provider==="bybit");
+  const payload=initial.snapshots.find(row=>row.provider==="bybit").payload_json;
+  const base=new Date(Date.now()+24*60*60*1000).toISOString();
+  // 10,050 scalar-only test rows with deterministic increasing UTC timestamps.
+  await db.execute({sql:`WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<10049)
+    INSERT INTO portfolio_snapshots (id,connection_id,user_id,provider,account_net_usd,external_flow_usd,payload_json,synced_at)
+    SELECT printf('cap-%05d',n),?,?,?,600+n,0,?,strftime('%Y-%m-%dT%H:%M:%fZ',julianday(?) + n/86400.0) FROM seq`,
+    args:[active.id,active.user_id,active.provider,payload,base]});
+  const portfolio=await buildPortfolio(active.user_id);
+  assert.equal(portfolio.historyMeta.truncated,true);
+  assert.equal(portfolio.historyMeta.observationCount,10000);
+  assert.equal(portfolio.returns.all,null);
+  assert.equal(portfolio.history[0].valueKrw,(650+150)*1400);
+  assert.equal(portfolio.history.at(-1).valueKrw,portfolio.totalNetWorthKrw);
+  assert.equal(portfolio.totalNetWorthKrw,(10649+150)*1400);
+});
+
+test("adding an already registered wallet chain is a no-op with checksum case variations", async t => {
+  const { encryptJson }=await import("@/lib/server/crypto.ts");
+  const db=getDbClient();
+  const initial=await state();
+  const userId=initial.connections.find(row=>row.provider==="bybit").user_id;
+  const address="0x"+"a".repeat(40);
+  const encrypted=await encryptJson({apiKey:"test",secretKey:"test",passphrase:"test",walletEntries:[{address,chains:["1"]}]});
+  await db.execute({sql:"INSERT INTO connections (id,user_id,provider,label,encrypted_credentials) VALUES ('test-wallet',?,'okx_wallet','Wallet',?)",args:[userId,encrypted]});
+  let providerRequests=0;
+  t.mock.method(globalThis,"fetch",async input=>{
+    const url=new URL(String(input));
+    if(url.pathname==="/v1/ticker") return new Response(JSON.stringify([{trade_price:1400}]));
+    providerRequests++;
+    throw Error("unexpected provider fetch");
+  });
+  const before=await state();
+  const response=await route.POST(request({action:"add_wallet_entries",provider:"okx_wallet",walletEntries:[{address:"0x"+"A".repeat(40),chains:["1"]}]}));
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).ok,true);
+  assert.equal(providerRequests,0);
+  assert.deepEqual(await state(),before);
+});

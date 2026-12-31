@@ -81,12 +81,16 @@ export type PortfolioResponse = {
     at: string;
     valueKrw: number;
     externalFlowKrw: number;
-    returnPct: number;
+    returnPct: number | null;
   }>;
+  historyMeta: { truncated: boolean; observationCount: number; sampledCount: number; from: string | null; to: string | null };
+  dayChange: { amount: number; percent: number } | null;
   returns: {
     day: number | null;
     week: number | null;
     month: number | null;
+    quarter: number | null;
+    year: number | null;
     all: number | null;
   };
   warnings: string[];

@@ -1,4 +1,4 @@
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import {
@@ -16,7 +16,7 @@ import {
   type ProviderSnapshot,
 } from "@/lib/portfolio-types";
 import { fetchJson, numberValue } from "@/lib/server/http";
-import { periodReturnPct } from "@/lib/server/portfolio-math";
+import { buildPortfolioHistory, HISTORY_LIMIT } from "@/lib/server/portfolio-history";
 
 const FALLBACK_KRW_USD = 1382;
 const STABLES = new Set(["USDT", "USDC", "FDUSD", "BUSD", "DAI", "TUSD", "USDE", "USDS", "USDG", "KRW"]);
@@ -84,7 +84,7 @@ export function connectionSummary(row: typeof connections.$inferSelect): Connect
 function safeSnapshot(value: string): ProviderSnapshot | null {
   try {
     const parsed = JSON.parse(value) as ProviderSnapshot;
-    return parsed && Array.isArray(parsed.holdings) && Array.isArray(parsed.positions)
+    return parsed && Array.isArray(parsed.holdings) && Array.isArray(parsed.positions) && Array.isArray(parsed.warnings)
       ? parsed
       : null;
   } catch {
@@ -115,29 +115,58 @@ function signedExposure(position: NormalizedPosition): number {
 
 export async function buildPortfolio(userId: string) {
   const db = getDb();
-  const [connectionRows, snapshotRows, overrides, fxKrw] = await Promise.all([
-    db
-      .select()
-      .from(connections)
-      .where(eq(connections.userId, userId))
-      .orderBy(asc(connections.createdAt)),
-    db
-      .select()
-      .from(portfolioSnapshots)
-      .where(eq(portfolioSnapshots.userId, userId))
-      .orderBy(desc(portfolioSnapshots.syncedAt))
-      .limit(360),
-    db
-      .select()
-      .from(costBasisOverrides)
-      .where(eq(costBasisOverrides.userId, userId)),
+  // The indexed latest-per-connection lookup is independent of the history cap.
+  // Select payload JSON only for the latest observation of each active account.
+  const latestQuery = db.select({ snapshot: portfolioSnapshots }).from(connections)
+    .innerJoin(portfolioSnapshots, sql`${portfolioSnapshots.id} = (
+      SELECT p.id FROM portfolio_snapshots p
+      WHERE p.connection_id = ${connections.id} AND p.user_id = ${connections.userId}
+      ORDER BY p.synced_at DESC, p.id DESC LIMIT 1
+    )`)
+    .where(eq(connections.userId, userId));
+  const historyQuery = db.select({
+    id: portfolioSnapshots.id, connectionId: portfolioSnapshots.connectionId,
+    syncedAt: portfolioSnapshots.syncedAt, accountNetUsd: portfolioSnapshots.accountNetUsd,
+    externalFlowUsd: portfolioSnapshots.externalFlowUsd,
+  }).from(portfolioSnapshots)
+    .innerJoin(connections, and(eq(connections.id, portfolioSnapshots.connectionId),
+      eq(connections.userId, portfolioSnapshots.userId)))
+    .where(eq(portfolioSnapshots.userId, userId))
+    .orderBy(desc(portfolioSnapshots.syncedAt), desc(portfolioSnapshots.id))
+    .limit(HISTORY_LIMIT + 1);
+  // If a cap boundary exists, seed with the latest observation at or before
+  // the excluded timestamp. Keep the read in the same batch as current/history.
+  const seedQuery = db.select({
+    id: portfolioSnapshots.id, connectionId: portfolioSnapshots.connectionId,
+    syncedAt: portfolioSnapshots.syncedAt, accountNetUsd: portfolioSnapshots.accountNetUsd,
+    externalFlowUsd: portfolioSnapshots.externalFlowUsd,
+  }).from(connections).innerJoin(portfolioSnapshots, sql`${portfolioSnapshots.id} = (
+    SELECT p.id FROM portfolio_snapshots p
+    WHERE p.connection_id = ${connections.id} AND p.user_id = ${connections.userId}
+      AND p.synced_at <= (
+        SELECT h.synced_at FROM portfolio_snapshots h JOIN connections c
+          ON c.id = h.connection_id AND c.user_id = h.user_id
+        WHERE h.user_id = ${userId}
+        ORDER BY h.synced_at DESC, h.id DESC LIMIT 1 OFFSET ${HISTORY_LIMIT}
+      )
+    ORDER BY p.synced_at DESC, p.id DESC LIMIT 1
+  )`).where(eq(connections.userId, userId));
+  const [[connectionRows, latest, historyRows, overrides, seeds], fxKrw] = await Promise.all([
+    db.batch([
+      db.select().from(connections).where(eq(connections.userId, userId)).orderBy(asc(connections.createdAt)),
+      latestQuery, historyQuery,
+      db.select().from(costBasisOverrides).where(eq(costBasisOverrides.userId, userId)),
+      seedQuery,
+    ]),
     getKrwUsdRate(),
   ]);
-
-  const latestRows = new Map<string, (typeof snapshotRows)[number]>();
-  for (const row of snapshotRows) {
-    if (!latestRows.has(row.connectionId)) latestRows.set(row.connectionId, row);
-  }
+  const latestRows = new Map(latest.map(({snapshot}) => [snapshot.connectionId, snapshot]));
+  const truncated = historyRows.length > HISTORY_LIMIT;
+  const boundary = truncated ? historyRows[HISTORY_LIMIT].syncedAt : null;
+  // Never split a simultaneous valuation event across the cap.
+  const chronological = historyRows.slice(0, HISTORY_LIMIT)
+    .filter(row => row.syncedAt !== boundary).reverse();
+  const historyResult = buildPortfolioHistory(chronological, seeds, truncated, fxKrw);
 
   const overrideMap = new Map(
     overrides.map((override) => [
@@ -148,6 +177,7 @@ export async function buildPortfolio(userId: string) {
   const assets = new Map<string, AssetAccumulator>();
   const allPositions: Array<NormalizedPosition & { provider: Provider }> = [];
   const warnings: string[] = [];
+  if (truncated) warnings.push("이력 조회 한도에 도달했습니다. 전체 기간 수익률은 표시하지 않습니다.");
 
   function asset(symbolValue: string): AssetAccumulator {
     const symbol = symbolValue.toUpperCase();
@@ -273,33 +303,6 @@ export async function buildPortfolio(userId: string) {
     }))
     .sort((a, b) => b.totalValueKrw - a.totalValueKrw);
 
-  const historyByConnection = new Map<string, number>();
-  let previousTotal = 0;
-  let cumulativeReturn = 0;
-  const history = [...snapshotRows]
-    .reverse()
-    .map((row) => {
-      historyByConnection.set(row.connectionId, row.accountNetUsd);
-      const total = Array.from(historyByConnection.values()).reduce((sum, value) => sum + value, 0);
-      const flow = row.externalFlowUsd;
-      if (previousTotal > 0) {
-        const periodReturn = (total - previousTotal - flow) / previousTotal;
-        cumulativeReturn = (1 + cumulativeReturn) * (1 + periodReturn) - 1;
-      }
-      previousTotal = total;
-      return {
-        at: row.syncedAt,
-        valueKrw: total * fxKrw,
-        externalFlowKrw: flow * fxKrw,
-        returnPct: cumulativeReturn * 100,
-      };
-    })
-    .filter((point, index, rows) => {
-      const next = rows[index + 1];
-      return !next || Math.abs(new Date(next.at).getTime() - new Date(point.at).getTime()) > 30_000;
-    })
-    .slice(-120);
-
   const positions = allPositions
     .map((position) => ({
       provider: position.provider,
@@ -348,15 +351,6 @@ export async function buildPortfolio(userId: string) {
     }
   }
 
-  const periodReturn = (days: number) => {
-    if (history.length < 2) return null;
-    const cutoff = Date.now() - days * 86_400_000;
-    const start = history.find((point) => new Date(point.at).getTime() >= cutoff) ?? history[0];
-    const end = history.at(-1)!;
-    if (start === end) return null;
-    return periodReturnPct(start.returnPct, end.returnPct);
-  };
-
   return {
     mode: connectionRows.length && latestRows.size ? "live" : "empty",
     fxKrw,
@@ -371,13 +365,7 @@ export async function buildPortfolio(userId: string) {
     accounts,
     allocation,
     composition: { spotKrw, derivativeEquityKrw, stableKrw },
-    history,
-    returns: {
-      day: periodReturn(1),
-      week: periodReturn(7),
-      month: periodReturn(30),
-      all: history.length > 1 ? history.at(-1)!.returnPct : null,
-    },
+    ...historyResult,
     warnings,
     availableProviders: PROVIDERS,
   };

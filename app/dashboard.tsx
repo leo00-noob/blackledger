@@ -548,7 +548,8 @@ function liveChartData(portfolio: PortfolioResponse, range: Range) {
   const source = portfolio.history.filter(
     (point) => range === "ALL" || new Date(point.at).getTime() >= cutoff,
   )
-  const points = source.length ? source : portfolio.history.slice(-1)
+  const previous = range !== "ALL" && source.length ? portfolio.history.findLast(point => new Date(point.at).getTime() < cutoff) : undefined
+  const points = previous ? [previous, ...source] : source
   const normalized = points.map((point, index) => ({
     date: new Intl.DateTimeFormat("ko-KR", {
       timeZone: "Asia/Seoul",
@@ -719,7 +720,7 @@ export function Dashboard() {
   const totalAssets = liveMode && portfolio ? portfolio.totalNetWorthKrw : TOTAL_ASSETS
   const chartData = React.useMemo(
     () =>
-      liveMode && portfolio?.history.length
+      liveMode && portfolio
         ? liveChartData(portfolio, range)
         : buildChartData(range, totalAssets),
     [liveMode, portfolio, range, totalAssets],
@@ -765,13 +766,8 @@ export function Dashboard() {
     ]
   }, [liveMode, portfolio])
 
-  const todayChange = React.useMemo(() => {
-    if (!liveMode || !portfolio || portfolio.history.length < 2) return { amount: 0, percent: 0 }
-    const last = portfolio.history.at(-1)!
-    const previous = portfolio.history.at(-2)!
-    const amount = last.valueKrw - previous.valueKrw - last.externalFlowKrw
-    return { amount, percent: previous.valueKrw ? (amount / previous.valueKrw) * 100 : 0 }
-  }, [liveMode, portfolio])
+  const todayChange = portfolio?.dayChange ?? null
+  const selectedReturn = portfolio?.returns[({ "1D": "day", "7D": "week", "1M": "month", "3M": "quarter", "1Y": "year", ALL: "all" } as const)[range]] ?? null
 
   const filteredAssets = React.useMemo(() => {
     const query = search.trim().toLowerCase()
@@ -1119,7 +1115,7 @@ export function Dashboard() {
   function renderActivity(standalone = false) {
     return (
       <div>
-        {standalone ? <SectionHeading eyebrow="Ledger" title="History" note="Deposits and internal transfers are separated from investment returns." /> : null}
+        {standalone ? <SectionHeading eyebrow="Ledger" title="History" note="Recorded coverage changes are adjusted; transfer history is not yet complete." /> : null}
         <div className="border-t border-neutral-300">
           {(liveMode ? [] : ACTIVITY).map((item) => (
             <div key={`${item.time}-${item.asset}`} className="grid gap-3 border-b border-neutral-300 py-5 sm:grid-cols-[1.2fr_.8fr_1.6fr_1fr] sm:items-center">
@@ -1162,16 +1158,16 @@ export function Dashboard() {
                 {formatMoney(totalAssets, currency)}
               </p>
               <div className="mt-7 flex flex-wrap items-center gap-x-6 gap-y-2">
-                <span className="text-lg font-semibold tabular-nums">{formatSignedMoney(liveMode ? todayChange.amount : 1_468_240, currency)}</span>
-                <DirectionMark value={liveMode ? todayChange.percent : 1.82} />
-                <span className="text-sm text-neutral-500">{liveMode && portfolio && portfolio.history.length < 2 ? "baseline" : "today · flows excluded"}</span>
+                <span className="text-lg font-semibold tabular-nums">{liveMode && !todayChange ? "—" : formatSignedMoney(liveMode ? todayChange!.amount : 1_468_240, currency)}</span>
+                {(!liveMode || todayChange) && <DirectionMark value={liveMode ? todayChange!.percent : 1.82} />}
+                <span className="text-sm text-neutral-500">{liveMode && !todayChange ? "24H unavailable" : "24H · recorded flows adjusted"}</span>
               </div>
             </div>
             <div className="grid grid-cols-2 border-l border-t border-neutral-300 sm:grid-cols-4 xl:grid-cols-2">
               {periodStats.map((stat) => (
                 <div key={stat.label} className="border-b border-r border-neutral-300 px-4 py-5">
                   <p className="mb-3 text-xs font-semibold tracking-[0.12em] text-neutral-500">{stat.label}</p>
-                  {stat.value == null ? <span className="text-xs font-medium text-neutral-400">Baseline</span> : <DirectionMark value={stat.value} />}
+                  {stat.value == null ? <span className="text-xs font-medium text-neutral-400">Unavailable</span> : <DirectionMark value={stat.value} />}
                 </div>
               ))}
             </div>
@@ -1185,10 +1181,10 @@ export function Dashboard() {
                 <p className="mb-2 text-xs font-semibold uppercase tracking-[0.18em] text-neutral-500">Performance</p>
                 <div className="flex items-baseline gap-3">
                   <h2 className="text-3xl font-semibold tracking-[-0.04em]">Net-worth history</h2>
-                  {liveMode && portfolio?.history.length && portfolio.history.length < 2 ? (
-                    <span className="text-xs font-medium uppercase tracking-[0.08em] text-neutral-400">Building baseline</span>
+                  {liveMode && selectedReturn == null ? (
+                    <span className="text-xs font-medium uppercase tracking-[0.08em] text-neutral-400">Return unavailable</span>
                   ) : (
-                    <DirectionMark value={liveMode ? (portfolio?.returns.all ?? 0) : PERFORMANCE[range][PERFORMANCE[range].length - 1]} />
+                    <DirectionMark value={liveMode ? selectedReturn! : PERFORMANCE[range][PERFORMANCE[range].length - 1]} />
                   )}
                 </div>
               </div>
@@ -1205,6 +1201,8 @@ export function Dashboard() {
                 ))}
               </div>
             </div>
+            {liveMode && <p className="mb-3 text-xs text-neutral-500">Estimated USD return from nearby snapshots, adjusted for recorded flows only. KRW history uses the current exchange rate.</p>}
+            {chartData.length ? <>
             <div className="relative h-[270px] w-full md:h-[350px]">
               <div className="pointer-events-none absolute inset-x-0 top-1/3 border-t border-dashed border-neutral-200" />
               <div className="pointer-events-none absolute inset-x-0 top-2/3 border-t border-dashed border-neutral-200" />
@@ -1219,7 +1217,7 @@ export function Dashboard() {
             <div className="mt-2 flex justify-between text-xs tabular-nums text-neutral-400">
               <span>{chartData[0].date}</span>
               <span>{chartData[chartData.length - 1].date}</span>
-            </div>
+            </div></> : <p className="py-16 text-center text-sm text-neutral-500">No observations in this range.</p>}
           </div>
         )
       case "exposure":
@@ -1278,7 +1276,7 @@ export function Dashboard() {
       case "activity":
         return (
           <div>
-            <SectionHeading eyebrow="Ledger" title="Recent activity" note="Internal transfers do not count as portfolio returns." />
+            <SectionHeading eyebrow="Ledger" title="Recent activity" note="Transfer history is not yet complete." />
             {renderActivity()}
           </div>
         )
