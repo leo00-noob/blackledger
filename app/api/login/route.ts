@@ -7,23 +7,13 @@ import {
   sessionCookie,
 } from "@/lib/server/auth";
 import { LOGIN_WINDOW_SECONDS, reserveLoginAttempt } from "@/lib/server/auth-store";
+import { sameOrigin } from "@/lib/server/request-guard";
+import { operationalEvent } from "@/lib/server/operational-events";
 
 export const dynamic = "force-dynamic";
 
 function reply(body: object, status = 200, headers: Record<string, string> = {}) {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store", ...headers } });
-}
-
-function sameOrigin(request: Request): boolean {
-  if (request.headers.get("sec-fetch-site") === "cross-site") return false;
-  const origin = request.headers.get("origin");
-  if (!origin) return true; // Non-browser clients; cookie still requires authentication.
-  // Next can normalize request.url to localhost or a deployment hostname.
-  // Use the incoming Host (browsers cannot override it) with the platform scheme.
-  const url = new URL(request.url);
-  const host = request.headers.get("host") ?? url.host;
-  const protocol = process.env.VERCEL === "1" ? "https:" : url.protocol;
-  return origin === `${protocol}//${host}`;
 }
 
 // Bound the body even when Content-Length is missing (e.g. chunked requests).
@@ -73,7 +63,7 @@ export async function POST(request: Request) {
     const token = await createSession();
     return reply({ ok: true }, 200, { "Set-Cookie": sessionCookie(token) });
   } catch {
-    console.error("Login authentication store unavailable");
+    operationalEvent("login_unavailable", 503);
     return reply({ error: "로그인 서비스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요." }, 503);
   }
 }
@@ -84,7 +74,7 @@ export async function DELETE(request: Request) {
     await revokeSession(readCookie(request.headers.get("cookie"), SESSION_COOKIE));
     return reply({ ok: true }, 200, { "Set-Cookie": sessionCookie("", 0) });
   } catch {
-    console.error("Logout authentication store unavailable");
+    operationalEvent("logout_unavailable", 503);
     return reply({ error: "로그아웃에 실패했습니다. 다시 시도해 주세요." }, 503);
   }
 }

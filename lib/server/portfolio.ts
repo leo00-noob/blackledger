@@ -16,6 +16,7 @@ import {
   type ProviderSnapshot,
 } from "@/lib/portfolio-types";
 import { fetchJson, numberValue } from "@/lib/server/http";
+import { operationalEvent } from "@/lib/server/operational-events";
 import { buildPortfolioHistory, HISTORY_LIMIT } from "@/lib/server/portfolio-history";
 
 const FALLBACK_KRW_USD = 1382;
@@ -92,7 +93,7 @@ function safeSnapshot(value: string): ProviderSnapshot | null {
   }
 }
 
-export async function getKrwUsdRate(): Promise<number> {
+export async function getKrwUsdQuote(): Promise<{rate: number; fallback: boolean}> {
   const endpoints = [
     "https://api.upbit.com/v1/ticker?markets=KRW-USDT",
     "https://api.bithumb.com/v1/ticker?markets=KRW-USDT",
@@ -101,12 +102,13 @@ export async function getKrwUsdRate(): Promise<number> {
     try {
       const response = await fetchJson<Array<Record<string, unknown>>>(endpoint);
       const rate = numberValue(response[0]?.trade_price);
-      if (rate > 500 && rate < 5000) return rate;
+      if (rate > 500 && rate < 5000) return {rate, fallback: false};
     } catch {
       // Try the next domestic venue, then use the conservative fallback.
     }
   }
-  return FALLBACK_KRW_USD;
+  operationalEvent("fx_fallback", 503);
+  return {rate: FALLBACK_KRW_USD, fallback: true};
 }
 
 function signedExposure(position: NormalizedPosition): number {
@@ -151,15 +153,16 @@ export async function buildPortfolio(userId: string) {
       )
     ORDER BY p.synced_at DESC, p.id DESC LIMIT 1
   )`).where(eq(connections.userId, userId));
-  const [[connectionRows, latest, historyRows, overrides, seeds], fxKrw] = await Promise.all([
+  const [[connectionRows, latest, historyRows, overrides, seeds], fxQuote] = await Promise.all([
     db.batch([
       db.select().from(connections).where(eq(connections.userId, userId)).orderBy(asc(connections.createdAt)),
       latestQuery, historyQuery,
       db.select().from(costBasisOverrides).where(eq(costBasisOverrides.userId, userId)),
       seedQuery,
     ]),
-    getKrwUsdRate(),
+    getKrwUsdQuote(),
   ]);
+  const fxKrw = fxQuote.rate;
   const latestRows = new Map(latest.map(({snapshot}) => [snapshot.connectionId, snapshot]));
   const truncated = historyRows.length > HISTORY_LIMIT;
   const boundary = truncated ? historyRows[HISTORY_LIMIT].syncedAt : null;
@@ -177,6 +180,7 @@ export async function buildPortfolio(userId: string) {
   const assets = new Map<string, AssetAccumulator>();
   const allPositions: Array<NormalizedPosition & { provider: Provider }> = [];
   const warnings: string[] = [];
+  if (fxQuote.fallback) warnings.push("실시간 환율을 확인하지 못했습니다. 원화 평가액은 임시 환율 기준입니다.");
   if (truncated) warnings.push("이력 조회 한도에 도달했습니다. 전체 기간 수익률은 표시하지 않습니다.");
 
   function asset(symbolValue: string): AssetAccumulator {
