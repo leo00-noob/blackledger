@@ -25,10 +25,14 @@ function connectionConfig() {
   return { url, authToken: authToken || undefined };
 }
 
+export function getDbClient(): Client {
+  if (!client) client = createClient(connectionConfig());
+  return client;
+}
+
 export function getDb(): Db {
   if (!db) {
-    client = createClient(connectionConfig());
-    db = drizzle(client, { schema });
+    db = drizzle(getDbClient(), { schema });
   }
   return db;
 }

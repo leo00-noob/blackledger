@@ -1,11 +1,9 @@
-import { hmac } from "@/lib/server/crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
-// Single-owner password login. The Sites build relied on identity headers
-// injected by the ChatGPT sign-in proxy; on Vercel the dashboard is guarded by
-// DASHBOARD_PASSWORD instead. A successful login sets an httpOnly cookie whose
-// value is an HMAC of the password under the credential encryption key, so
-// changing either secret signs everyone out.
+import { deleteSession, hash, insertSession, readSession, SESSION_MAX_AGE, touchSession } from "@/lib/server/auth-store";
 
+// Opaque, independent 256-bit session tokens; only a hash is persisted.
+// The credential-encryption key is never used by the login/session system.
 export type ApiUser = {
   id: string;
   email: string | null;
@@ -13,41 +11,32 @@ export type ApiUser = {
 
 export const SESSION_COOKIE = "bl_session";
 const OWNER_ID = "owner";
-const ONE_YEAR_SECONDS = 60 * 60 * 24 * 365;
 
 function dashboardPassword(): string {
   const password = process.env.DASHBOARD_PASSWORD?.trim();
-  if (!password) {
-    throw new Error("DASHBOARD_PASSWORD가 설정되지 않았습니다. Vercel 환경변수에 추가해 주세요.");
-  }
+  if (!password) throw new Error("Dashboard password is not configured");
   return password;
 }
 
-function encryptionKeyMaterial(): string {
-  const key = process.env.CREDENTIAL_ENCRYPTION_KEY?.trim();
-  if (!key) {
-    throw new Error("CREDENTIAL_ENCRYPTION_KEY가 설정되지 않았습니다.");
-  }
-  return key;
+function validToken(token: string | null | undefined): token is string {
+  return typeof token === "string" && /^[A-Za-z0-9_-]{43}$/.test(token);
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
+function passwordTag(token: string): string {
+  // A database-only leak cannot use this tag to guess the password without
+  // also possessing the original random session token.
+  return createHmac("sha256", token).update("blackledger-session-password:v1\0").update(dashboardPassword()).digest("hex");
 }
 
-export async function sessionToken(): Promise<string> {
-  return (await hmac(encryptionKeyMaterial(), `session:${dashboardPassword()}`, "hex")) as string;
+export async function createSession(): Promise<string> {
+  const token = randomBytes(32).toString("base64url");
+  await insertSession(hash(token), passwordTag(token));
+  return token;
 }
 
 export async function passwordMatches(candidate: string): Promise<boolean> {
-  // Compare HMACs rather than raw strings so the comparison stays constant-time
-  // regardless of password length.
-  const expected = await hmac(encryptionKeyMaterial(), `login:${dashboardPassword()}`, "hex");
-  const provided = await hmac(encryptionKeyMaterial(), `login:${candidate}`, "hex");
-  return constantTimeEqual(String(expected), String(provided));
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  return timingSafeEqual(digest(dashboardPassword()), digest(candidate));
 }
 
 export function readCookie(cookieHeader: string | null, name: string): string | null {
@@ -58,7 +47,6 @@ export function readCookie(cookieHeader: string | null, name: string): string | 
       try {
         return decodeURIComponent(rest.join("="));
       } catch {
-        // Invalid percent encoding must fail closed, not produce a server error.
         return null;
       }
     }
@@ -67,12 +55,25 @@ export function readCookie(cookieHeader: string | null, name: string): string | 
 }
 
 export async function isValidSession(token: string | null | undefined): Promise<boolean> {
-  if (!token) return false;
+  if (!validToken(token)) return false;
   try {
-    return constantTimeEqual(token, await sessionToken());
+    const tokenHash = hash(token);
+    const session = await readSession(tokenHash);
+    if (!session || !/^[a-f0-9]{64}$/.test(session.passwordTag)) return false;
+    if (!timingSafeEqual(Buffer.from(session.passwordTag, "hex"), Buffer.from(passwordTag(token), "hex"))) {
+      await deleteSession(tokenHash);
+      return false;
+    }
+    return await touchSession(tokenHash, session.lastSeenAt);
   } catch {
+    // Auth DB/config failures never grant access.
+    console.error("Session validation unavailable");
     return false;
   }
+}
+
+export async function revokeSession(token: string | null | undefined) {
+  if (validToken(token)) await deleteSession(hash(token));
 }
 
 export async function getApiUser(request: Request): Promise<ApiUser | null> {
@@ -80,8 +81,8 @@ export async function getApiUser(request: Request): Promise<ApiUser | null> {
   return (await isValidSession(token)) ? { id: OWNER_ID, email: null } : null;
 }
 
-export function sessionCookie(token: string, maxAge = ONE_YEAR_SECONDS): string {
-  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
+export function sessionCookie(token: string, maxAge = SESSION_MAX_AGE): string {
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
 }
 
 export function unauthorized() {
