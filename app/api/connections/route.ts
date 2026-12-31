@@ -13,6 +13,8 @@ import { getApiUser, unauthorized } from "@/lib/server/auth";
 import { decryptJson, encryptJson } from "@/lib/server/crypto";
 import { cleanProviderError, ProviderError } from "@/lib/server/http";
 import { buildPortfolio, connectionSummary } from "@/lib/server/portfolio";
+import { isRecord, readJsonObject, requireSameOrigin } from "@/lib/server/request-guard";
+import { operationalEvent } from "@/lib/server/operational-events";
 import { assertSnapshotSafe } from "@/lib/server/snapshot-guard";
 import {
   publicCredentialSummary,
@@ -196,14 +198,15 @@ function mergeWalletEntries(
 export async function GET(request: Request) {
   const user = await getApiUser(request);
   if (!user) return unauthorized();
-  await ensureDatabase();
   try {
+    await ensureDatabase();
     const rows = await ownedConnections(user.id);
     return Response.json(
       { connections: rows.map(connectionSummary) },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
+    operationalEvent("connections_read_failed", 500);
     return Response.json(
       { error: connectionError(error) },
       { status: 500, headers: { "Cache-Control": "no-store" } },
@@ -214,14 +217,10 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const user = await getApiUser(request);
   if (!user) return unauthorized();
-  await ensureDatabase();
-  const declaredLength = Number(request.headers.get("content-length") ?? 0);
-  if (declaredLength > 64_000) {
-    return Response.json({ error: "요청이 너무 큽니다." }, { status: 413 });
-  }
-
   try {
-    const body = (await request.json()) as Record<string, unknown>;
+    requireSameOrigin(request);
+    const body = await readJsonObject(request);
+    await ensureDatabase();
     const action = typeof body.action === "string" ? body.action : "";
     const provider = body.provider;
     if (provider != null && !isProvider(provider)) {
@@ -233,7 +232,8 @@ export async function POST(request: Request) {
       if (!isProvider(provider)) {
         throw new ProviderError("연결 대상을 선택해 주세요.", 400);
       }
-      const submitted = (body.credentials ?? {}) as ProviderCredentials & Record<string, unknown>;
+      if (!isRecord(body.credentials)) throw new ProviderError("연결 정보를 확인해 주세요.", 400);
+      const submitted = body.credentials as ProviderCredentials & Record<string, unknown>;
       rejectWalletSecrets(submitted);
       const credentials: ProviderCredentials = provider === "arcus"
         ? { arcusAddress: submitted.arcusAddress, arcusAccountIndex: submitted.arcusAccountIndex }
@@ -314,6 +314,7 @@ export async function POST(request: Request) {
 
       for (const row of rows) {
         const rowProvider = row.provider as Provider;
+        const started = Date.now();
         try {
           const credentials = await decryptJson<ProviderCredentials>(
             row.encryptedCredentials,
@@ -330,6 +331,7 @@ export async function POST(request: Request) {
           });
         } catch (error) {
           const message = connectionError(error);
+          operationalEvent("provider_sync_failed", error instanceof ProviderError ? error.status : 500, Date.now() - started);
           // Never overwrite a successful newer refresh (or a reconnected account)
           // with a delayed provider error. A failed refresh does not advance the
           // observation version, so an in-flight successful refresh can recover it.
@@ -367,6 +369,7 @@ export async function POST(request: Request) {
     throw new ProviderError("알 수 없는 작업입니다.", 400);
   } catch (error) {
     const status = error instanceof ProviderError ? error.status : 500;
+    if (status >= 500) operationalEvent("connections_write_failed", status);
     return Response.json(
       { error: connectionError(error) },
       { status, headers: { "Cache-Control": "no-store" } },

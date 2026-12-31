@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
+import { operationalEvent } from "@/lib/server/operational-events";
 import { deleteSession, hash, insertSession, readSession, SESSION_MAX_AGE, touchSession } from "@/lib/server/auth-store";
 
 // Opaque, independent 256-bit session tokens; only a hash is persisted.
@@ -67,7 +68,7 @@ export async function isValidSession(token: string | null | undefined): Promise<
     return await touchSession(tokenHash, session.lastSeenAt);
   } catch {
     // Auth DB/config failures never grant access.
-    console.error("Session validation unavailable");
+    operationalEvent("auth_validation_unavailable", 503);
     return false;
   }
 }

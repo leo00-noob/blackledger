@@ -64,3 +64,13 @@ Bitget 통합/Classic 계정·포지션·오류 처리, Binance 선물 폴백, �
 - 테스트는 모의 거래소 응답과 격리된 SQLite 데이터베이스를 사용합니다. 실제 연동 및 운영 계정의 자산 값은 소유자가 로그인 후 읽기 전용 동기화를 실행해야 확인할 수 있습니다.
 
 참고: [Bybit 포지션](https://bybit-exchange.github.io/docs/v5/position), [Bybit 계정 정보](https://bybit-exchange.github.io/docs/v5/account/account-info), [Drizzle LibSQL batch API](https://orm.drizzle.team/docs/latest-releases/drizzle-orm-v0286).
+
+## 운영 검증 (P3 / P4)
+
+- P3: 계정별 최신 스냅샷과 장기 이력을 분리합니다. 1만 건까지 필요한 수치 열만 조회하고 그래프는 최대 600점으로 축약합니다. 이력 한도에 도달하면 전체 수익률은 표시하지 않습니다. 기간 수익률은 기록된 외부 흐름만 조정하는 USD 기준 추정치이고, 원화 이력은 현재 환율 기준입니다. 충분히 가까운 기준점이 없거나 기간 말 데이터가 오래되면 표시하지 않습니다.
+- P4: 공개 `/api/health`는 서버의 응답 가능 여부(liveness)만 확인합니다. DB, 거래소, 계정 잔고의 정상 여부를 보장하지 않습니다.
+- 읽기 전용 스모크 체크: `node scripts/healthcheck.mjs https://<deployment-domain>/`. 로그에는 경로, HTTP 상태, 소요 시간, 성공 여부만 기록합니다. 로그인·동기화·운영 데이터 변경은 수행하지 않습니다.
+- GitHub Actions의 Black Ledger verification은 PR 및 main push에 설치·테스트·타입 검사·빌드를 수행합니다. 운영 비밀값을 넣지 않습니다. 배포 전에 로컬 검증과 PR/Vercel Preview 결과를 확인하세요.
+- Vercel 런타임 로그에서 `component=blackledger` 이벤트를 확인합니다. 기록하는 것은 고정된 이벤트 이름, 상태 코드, 소요 시간뿐이며 API 키·계정 ID·잔고·요청 본문·DB 오류 원문은 기록하지 않습니다. `portfolio_read_failed`, `provider_sync_failed`, `auth_validation_unavailable`, `fx_fallback` 등 실패 이벤트를 우선 점검합니다. 경고/오류가 없다고 실제 거래소 조회를 성공한 것은 아닙니다.
+- 환율 조회 실패 시 원화 금액이 임시 환율임을 경고하며 평균단가 새 저장을 중단합니다. 이전 기록은 변경하지 않습니다.
+- 인증된 실제 계정의 읽기 전용 동기화, DB 접근 및 거래소 API 권한은 소유자가 로그인해 별도로 확인합니다. 문제가 있으면 직전 READY 배포로 롤백하는 것을 검토하고, 운영 DB 데이터와 비밀값은 별도 권한 없이 수정하거나 삭제하지 않습니다.
