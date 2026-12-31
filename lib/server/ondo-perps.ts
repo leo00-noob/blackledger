@@ -109,8 +109,9 @@ export async function syncOndoPerps(credentials: ProviderCredentials): Promise<P
   const holdings: NormalizedHolding[] = [];
   for (const row of balances) {
     const symbol = String(row.coin ?? "").trim().toUpperCase();
-    const amount = finite(row.total) ?? 0;
-    if (!symbol || amount <= 0) continue;
+    const amount = finite(row.total);
+    if (!symbol || amount === null || amount < 0) throw new ProviderError("Ondo 현물 잔고 응답이 올바르지 않습니다.");
+    if (amount === 0) continue;
     const reportedValue = finite(row.usdValue) ?? 0;
     const priceUsd = reportedValue > 0
       ? reportedValue / amount
@@ -152,8 +153,15 @@ export async function syncOndoPerps(credentials: ProviderCredentials): Promise<P
     for (const raw of positionsResult) {
       const row = object(raw);
       const market = String(row.market ?? "");
-      const amount = Math.abs(numberValue(row.netQuantity));
-      if (!market || amount === 0) continue;
+      const quantity = finite(row.netQuantity);
+      if (quantity === null) throw new ProviderError("Ondo 선물 포지션 수량을 확인할 수 없습니다.");
+      const amount = Math.abs(quantity);
+      if (amount === 0) continue;
+      const direction = String(row.direction).toLowerCase();
+      if (!market || !["long", "short"].includes(direction) || !(numberValue(row.markPrice) > 0) ||
+          finite(row.unrealizedPnl) === null) {
+        throw new ProviderError("Ondo 선물 포지션 응답이 올바르지 않습니다.");
+      }
       positions.push({
         symbol: market.replace(/-USD\.P$/i, "").toUpperCase(),
         venue: "Ondo Perps",
@@ -170,6 +178,9 @@ export async function syncOndoPerps(credentials: ProviderCredentials): Promise<P
     }
     derivatives = true;
   } catch (error) {
+    positions.length = 0;
+    const collateral = holdings.findIndex(holding => holding.account === "Perps equity");
+    if (collateral >= 0) holdings.splice(collateral, 1);
     warnings.push(`Ondo 선물 계정 조회 실패: ${error instanceof Error ? error.message : "알 수 없는 오류"}`);
   }
 
@@ -179,7 +190,7 @@ export async function syncOndoPerps(credentials: ProviderCredentials): Promise<P
     holdings,
     positions,
     warnings,
-    coverage: { spot: true, derivatives },
+    coverage: { spot: true, derivatives, ...(holdings.some(holding => holding.amount > 0 && holding.priceUsd <= 0) ? { valuation: false } : {}) },
     syncedAt: new Date().toISOString(),
   };
 }

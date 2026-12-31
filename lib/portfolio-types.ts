@@ -89,6 +89,8 @@ export type NormalizedHolding = {
 
 export type NormalizedPosition = {
   symbol: string;
+  // Preserve actual contract identifiers when known (e.g. Bybit USDC BTCPERP).
+  contractSymbol?: string;
   venue: string;
   side: "LONG" | "SHORT";
   amount: number;
@@ -111,6 +113,9 @@ export type ProviderSnapshot = {
     spot?: boolean;
     funding?: boolean;
     derivatives?: boolean;
+    positions?: boolean;
+    valuation?: boolean;
+    walletBalances?: boolean;
   };
   syncedAt: string;
 };

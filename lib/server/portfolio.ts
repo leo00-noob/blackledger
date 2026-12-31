@@ -172,6 +172,9 @@ export async function buildPortfolio(userId: string) {
   }
 
   for (const connection of connectionRows) {
+    if (connection.status === "error") {
+      warnings.push(`${connection.label}: 최신 조회 실패 — 마지막 정상 데이터를 표시합니다 (${connection.lastSyncedAt ?? "정상 기록 없음"}).`);
+    }
     const row = latestRows.get(connection.id);
     if (!row) continue;
     const snapshot = safeSnapshot(row.payloadJson);
@@ -191,7 +194,7 @@ export async function buildPortfolio(userId: string) {
             : "exchange"
           : "unavailable";
       const unrealizedPnlUsd =
-        averageEntryUsd && sourceHolding.category !== "collateral"
+        averageEntryUsd && sourceHolding.category !== "collateral" && sourceHolding.priceUsd > 0
           ? (sourceHolding.priceUsd - averageEntryUsd) * sourceHolding.amount
           : 0;
       target.totalValueUsd += sourceHolding.valueUsd;
@@ -199,8 +202,10 @@ export async function buildPortfolio(userId: string) {
         target.spotValueUsd += sourceHolding.valueUsd;
       }
       target.unrealizedPnlUsd += unrealizedPnlUsd;
-      target.priceNumerator += sourceHolding.priceUsd * Math.abs(sourceHolding.amount);
-      target.priceWeight += Math.abs(sourceHolding.amount);
+      if (sourceHolding.priceUsd > 0) {
+        target.priceNumerator += sourceHolding.priceUsd * Math.abs(sourceHolding.amount);
+        target.priceWeight += Math.abs(sourceHolding.amount);
+      }
       if (sourceHolding.change24Pct != null) {
         target.changeNumerator += sourceHolding.change24Pct * Math.abs(sourceHolding.valueUsd);
         target.changeWeight += Math.abs(sourceHolding.valueUsd);
@@ -298,7 +303,7 @@ export async function buildPortfolio(userId: string) {
   const positions = allPositions
     .map((position) => ({
       provider: position.provider,
-      symbol: `${position.symbol}USDT`,
+      symbol: position.contractSymbol ?? `${position.symbol}USDT`,
       assetSymbol: position.symbol,
       side: position.side,
       venue: position.venue,

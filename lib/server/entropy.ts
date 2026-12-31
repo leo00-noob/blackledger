@@ -37,7 +37,10 @@ export async function syncEntropy(credentials: ProviderCredentials): Promise<Pro
     info("userAbstraction", address),
     info("clearinghouseState", address, "io"),
   ]);
-  const mode = typeof modeResponse === "string" ? modeResponse : "";
+  if (typeof modeResponse !== "string" || !modeResponse.trim()) {
+    throw new ProviderError("Entropy 계정 모드를 확인할 수 없습니다.");
+  }
+  const mode = modeResponse;
   const state = row(stateResponse);
   if (!Array.isArray(state.assetPositions) || !state.marginSummary || typeof state.marginSummary !== "object") {
     throw new ProviderError("Entropy 계정 응답에서 잔고 또는 포지션을 확인할 수 없습니다.");
@@ -47,11 +50,15 @@ export async function syncEntropy(credentials: ProviderCredentials): Promise<Pro
   for (const item of state.assetPositions) {
     const position = row(row(item).position);
     const coin = String(position.coin ?? "");
+    if (!coin.startsWith("io:")) continue;
     const size = finite(position.szi);
-    if (!coin.startsWith("io:") || !size) continue;
+    if (size === null) throw new ProviderError("Entropy 포지션 수량을 확인할 수 없습니다.");
+    if (size === 0) continue;
     const symbol = coin.slice(3).toUpperCase();
-    if (!symbol) continue;
-    const notional = Math.abs(finite(position.positionValue) ?? 0);
+    const value = finite(position.positionValue);
+    const pnl = finite(position.unrealizedPnl);
+    if (!symbol || value === null || value === 0 || pnl === null) throw new ProviderError("Entropy 포지션 평가액을 확인할 수 없습니다.");
+    const notional = Math.abs(value);
     const mark = notional > 0 ? notional / Math.abs(size) : 0;
     const leverage = row(position.leverage);
     positions.push({
@@ -62,7 +69,7 @@ export async function syncEntropy(credentials: ProviderCredentials): Promise<Pro
       notionalUsd: notional,
       entryPriceUsd: finite(position.entryPx) ?? 0,
       markPriceUsd: mark,
-      unrealizedPnlUsd: finite(position.unrealizedPnl) ?? 0,
+      unrealizedPnlUsd: pnl,
       liquidationPriceUsd: finite(position.liquidationPx) ?? 0,
       leverage: finite(leverage.value) ?? 0,
       marginMode: String(leverage.type ?? "cross").toUpperCase(),
@@ -86,7 +93,11 @@ export async function syncEntropy(credentials: ProviderCredentials): Promise<Pro
     const usdc = spot.balances
       .map(row)
       .filter((balance) => balance.token === 0 || balance.coin === "USDC")
-      .reduce((sum, balance) => sum + (finite(balance.total) ?? 0), 0);
+      .reduce((sum, balance) => {
+        const total = finite(balance.total);
+        if (total === null) throw new ProviderError("Hyperliquid USDC 잔고를 확인할 수 없습니다.");
+        return sum + total;
+      }, 0);
     accountNetUsd = usdc + positions.reduce((sum, position) => sum + position.unrealizedPnlUsd, 0);
   }
   return {

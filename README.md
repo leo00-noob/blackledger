@@ -53,3 +53,14 @@ Coin-M 선물 및 별도 펀딩 계정은 현재 Bitget 조회 범위에서 제�
 npm test
 ```
 Bitget 통합/Classic 계정·포지션·오류 처리, Binance 선물 폴백, 서명, 로그인 세션을 네트워크 없이 검증합니다.
+
+## 거래소 연동 유지보수 (P2)
+
+- Bybit UNIFIED 지갑과 USDT·USDC linear 포지션의 커서 페이지를 조회합니다. 각 카테고리 최대 10페이지이며 반복 커서, 중복 포지션, 오류 응답은 실패로 처리합니다. 실제 마진 모드는 Account Info에서 확인합니다. Inverse·옵션·별도 Funding은 제외됩니다.
+- 잘못된 JSON, 누락된 잔고·포지션 목록 또는 기존 조회 범위의 축소는 정상 잔고 0과 구분합니다. Binance의 기존 REST/WebSocket/지갑 총액 폴백은 유지하되, 지갑 총액만 조회된 상태는 포지션 조회 완료로 보지 않습니다.
+- 시세가 확인되지 않은 잔고의 수량을 유지하고 경고를 표시합니다. 기존에 평가된 동일 자산의 가격 누락이나 기존 조회 범위가 축소되면 마지막 정상 스냅샷을 유지합니다. 처음 발견한 미평가 자산의 USD 평가액은 0이며 총액은 불완전할 수 있습니다.
+- OKX EVM 지갑은 대소문자 중복을 제거합니다. 조회 대상 지갑 중 하나의 요청이 실패하거나 응답이 누락되면 새 스냅샷을 저장하지 않습니다. 기존 미지원 체인은 경고와 함께 제외합니다.
+- 연결 상태 및 스냅샷의 성공 기록은 libSQL 배치로 함께 커밋합니다. 실패한 동기화는 이전 정상 스냅샷과 마지막 성공 시각을 보존하며 대시보드에 경고를 표시합니다. 저장된 이력·암호화 키·DB 스키마는 변경하지 않습니다.
+- 테스트는 모의 거래소 응답과 격리된 SQLite 데이터베이스를 사용합니다. 실제 연동 및 운영 계정의 자산 값은 소유자가 로그인 후 읽기 전용 동기화를 실행해야 확인할 수 있습니다.
+
+참고: [Bybit 포지션](https://bybit-exchange.github.io/docs/v5/position), [Bybit 계정 정보](https://bybit-exchange.github.io/docs/v5/account/account-info), [Drizzle LibSQL batch API](https://orm.drizzle.team/docs/latest-releases/drizzle-orm-v0286).

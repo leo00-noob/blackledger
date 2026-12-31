@@ -13,12 +13,19 @@ import { getApiUser, unauthorized } from "@/lib/server/auth";
 import { decryptJson, encryptJson } from "@/lib/server/crypto";
 import { cleanProviderError, ProviderError } from "@/lib/server/http";
 import { buildPortfolio, connectionSummary } from "@/lib/server/portfolio";
+import { assertSnapshotSafe } from "@/lib/server/snapshot-guard";
 import {
   publicCredentialSummary,
   syncProvider,
 } from "@/lib/server/providers";
 
 export const dynamic = "force-dynamic";
+
+function connectionError(error: unknown): string {
+  return error instanceof ProviderError
+    ? cleanProviderError(error)
+    : "연결 정보 또는 동기화 저장 처리에 실패했습니다. 다시 시도해 주세요.";
+}
 
 function rejectWalletSecrets(credentials: Record<string, unknown>) {
   const forbidden = ["privateKey", "private_key", "seed", "seedPhrase", "mnemonic"];
@@ -42,24 +49,33 @@ async function ownedConnections(userId: string, provider?: Provider) {
     );
 }
 
-async function persistSnapshot(
+function snapshotInsert(
   userId: string,
   connectionId: string,
   provider: Provider,
-  snapshot: Awaited<ReturnType<typeof syncProvider>>,
+  snapshot: ProviderSnapshot,
   externalFlowUsd = 0,
 ) {
-  const db = getDb();
-  await db.insert(portfolioSnapshots).values({
-    id: crypto.randomUUID(),
-    connectionId,
-    userId,
-    provider,
+  return getDb().insert(portfolioSnapshots).values({
+    id: crypto.randomUUID(), connectionId, userId, provider,
     accountNetUsd: snapshot.accountNetUsd,
     externalFlowUsd,
     payloadJson: JSON.stringify(snapshot),
     syncedAt: snapshot.syncedAt,
   });
+}
+
+async function latestSnapshot(userId: string, connectionId: string): Promise<ProviderSnapshot | null> {
+  const [latest] = await getDb().select({ payloadJson: portfolioSnapshots.payloadJson })
+    .from(portfolioSnapshots)
+    .where(and(eq(portfolioSnapshots.userId, userId), eq(portfolioSnapshots.connectionId, connectionId)))
+    .orderBy(desc(portfolioSnapshots.syncedAt)).limit(1);
+  if (!latest) return null;
+  try {
+    const parsed = JSON.parse(latest.payloadJson) as ProviderSnapshot;
+    if (!Array.isArray(parsed.holdings) || !Array.isArray(parsed.positions) || !Array.isArray(parsed.warnings)) return null;
+    return parsed;
+  } catch { return null; }
 }
 
 function hasDerivativeCoverage(snapshot: ProviderSnapshot): boolean {
@@ -152,7 +168,7 @@ export async function GET(request: Request) {
     );
   } catch (error) {
     return Response.json(
-      { error: cleanProviderError(error) },
+      { error: connectionError(error) },
       { status: 500, headers: { "Cache-Control": "no-store" } },
     );
   }
@@ -196,6 +212,7 @@ export async function POST(request: Request) {
       const now = snapshot.syncedAt;
       const existing = await ownedConnections(user.id, provider);
       const id = existing[0]?.id ?? crypto.randomUUID();
+      assertSnapshotSafe(snapshot, await latestSnapshot(user.id, id));
       const values = {
         id,
         userId: user.id,
@@ -208,22 +225,12 @@ export async function POST(request: Request) {
         lastError: null,
         updatedAt: now,
       };
-      await db
-        .insert(connections)
-        .values({ ...values, createdAt: existing[0]?.createdAt ?? now })
-        .onConflictDoUpdate({
-          target: [connections.userId, connections.provider],
-          set: values,
-        });
-      await persistSnapshot(
-        user.id,
-        id,
-        provider,
-        snapshot,
-        existing[0]
-          ? await coverageExpansionFlowUsd(user.id, id, snapshot)
-          : snapshot.accountNetUsd,
-      );
+      const flow = existing[0] ? await coverageExpansionFlowUsd(user.id, id, snapshot) : snapshot.accountNetUsd;
+      await db.batch([
+        db.insert(connections).values({ ...values, createdAt: existing[0]?.createdAt ?? now })
+          .onConflictDoUpdate({ target: [connections.userId, connections.provider], set: values }),
+        snapshotInsert(user.id, id, provider, snapshot, flow),
+      ]);
       return Response.json(
         {
           ok: true,
@@ -258,16 +265,12 @@ export async function POST(request: Request) {
         walletEntries: mergeWalletEntries(credentials.walletEntries, additions),
       };
       const snapshot = await syncProvider(provider, mergedCredentials);
+      assertSnapshotSafe(snapshot, await latestSnapshot(user.id, row.id));
       const encryptedCredentials = await encryptJson(mergedCredentials);
-      await persistSnapshot(
-        user.id,
-        row.id,
-        provider,
-        snapshot,
-        await accountCoverageExpansionFlowUsd(user.id, row.id, snapshot.accountNetUsd),
-      );
-      await db
-        .update(connections)
+      const flow = await accountCoverageExpansionFlowUsd(user.id, row.id, snapshot.accountNetUsd);
+      await db.batch([
+        snapshotInsert(user.id, row.id, provider, snapshot, flow),
+        db.update(connections)
         .set({
           encryptedCredentials,
           publicSummary: publicCredentialSummary(provider, mergedCredentials),
@@ -276,7 +279,8 @@ export async function POST(request: Request) {
           lastError: null,
           updatedAt: snapshot.syncedAt,
         })
-        .where(and(eq(connections.id, row.id), eq(connections.userId, user.id)));
+        .where(and(eq(connections.id, row.id), eq(connections.userId, user.id))),
+      ]);
 
       return Response.json(
         {
@@ -307,15 +311,11 @@ export async function POST(request: Request) {
             row.encryptedCredentials,
           );
           const snapshot = await syncProvider(rowProvider, credentials);
-          await persistSnapshot(
-            user.id,
-            row.id,
-            rowProvider,
-            snapshot,
-            await coverageExpansionFlowUsd(user.id, row.id, snapshot),
-          );
-          await db
-            .update(connections)
+          assertSnapshotSafe(snapshot, await latestSnapshot(user.id, row.id));
+          const flow = await coverageExpansionFlowUsd(user.id, row.id, snapshot);
+          await db.batch([
+            snapshotInsert(user.id, row.id, rowProvider, snapshot, flow),
+            db.update(connections)
             .set({
               publicSummary: publicCredentialSummary(rowProvider, credentials),
               status: "connected",
@@ -325,14 +325,15 @@ export async function POST(request: Request) {
             })
             .where(
               and(eq(connections.id, row.id), eq(connections.userId, user.id)),
-            );
+            ),
+          ]);
           results.push({
             provider: rowProvider,
             ok: true,
             warnings: snapshot.warnings,
           });
         } catch (error) {
-          const message = cleanProviderError(error);
+          const message = connectionError(error);
           await db
             .update(connections)
             .set({
@@ -380,7 +381,7 @@ export async function POST(request: Request) {
   } catch (error) {
     const status = error instanceof ProviderError ? error.status : 500;
     return Response.json(
-      { error: cleanProviderError(error) },
+      { error: connectionError(error) },
       { status, headers: { "Cache-Control": "no-store" } },
     );
   }
