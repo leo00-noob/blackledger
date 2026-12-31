@@ -63,3 +63,25 @@ export const costBasisOverrides = sqliteTable(
     index("cost_basis_user_idx").on(table.userId),
   ],
 );
+
+// Authentication state is isolated from portfolio and credential records.
+export const authSessions = sqliteTable(
+  "auth_sessions",
+  {
+    tokenHash: text("token_hash").primaryKey().notNull(),
+    passwordTag: text("password_tag").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+  },
+  (table) => [index("auth_sessions_expires_idx").on(table.expiresAt)],
+);
+
+export const authLoginLimits = sqliteTable(
+  "auth_login_limits",
+  {
+    clientKey: text("client_key").primaryKey().notNull(),
+    attempts: integer("attempts").notNull(),
+    windowEndsAt: integer("window_ends_at").notNull(),
+  },
+  (table) => [index("auth_login_limits_expiry_idx").on(table.windowEndsAt)],
+);

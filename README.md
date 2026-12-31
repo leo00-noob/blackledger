@@ -9,7 +9,7 @@ Ondo Perps 연결은 해당 EVM 지갑으로 발급한 `View` 전용 API Key ID�
 
 - Next.js 16 (App Router) · Vercel 서울 리전(icn1)
 - DB: Turso(libSQL) — 스키마는 `db/schema.ts`, 테이블은 첫 요청 때 자동 생성(`db/bootstrap.ts`)
-- 로그인: `DASHBOARD_PASSWORD` 하나로 잠금 (개인용)
+- 로그인: `DASHBOARD_PASSWORD` 하나로 잠금 (개인용). 7일 절대 만료/24시간 유휴 만료, 서버 측 세션 폐기, 15분당 로그인 요청 5회 제한(IP/IPv6 /64 기준).
 
 ## 환경변수 (Vercel → Settings → Environment Variables)
 
@@ -21,6 +21,14 @@ Ondo Perps 연결은 해당 EVM 지갑으로 발급한 `View` 전용 API Key ID�
 | `DASHBOARD_PASSWORD` | 대시보드 로그인 비밀번호 |
 
 `.env.example` 참고. 로컬 실행은 `.env.local`에 같은 값을 넣고 `npm run dev`.
+
+## 인증 유지보수 (P1)
+
+- 기존 장기 HMAC 쿠키는 더 이상 허용하지 않아 최초 1회 재로그인이 필요합니다.
+- 256비트 난수 세션 토큰의 SHA-256 해시만 인증 전용 `auth_sessions`에 저장합니다. 비밀번호 변경 시 유효성 검사에서 기존 세션을 거절하고 삭제합니다. 거래소 암호화 키와는 독립적입니다.
+- `auth_login_limits`에 인증 시도 횟수를 기록하며 성공/실패를 포함해 15분당 5회로 제한합니다. Vercel이 공급하는 IP를 사용하고, 신뢰 가능한 헤더가 없는 환경에서는 공통 버킷을 사용합니다. 여러 IP를 이용한 분산 공격을 완전히 막지는 못합니다.
+- 인증 테이블(및 인덱스)은 최초 인증 요청에서 자동 생성되며 기존 자산 및 연결 테이블에는 변경이 없습니다. 장애 발생 시 인증은 실패하도록 처리되며 새 환경변수는 필요하지 않습니다.
+- 화면 상단 로그아웃은 서버 세션을 삭제합니다. 24시간 동안 활동이 없으면 세션이 만료되며, 활동 갱신은 최대 5분 간격으로 기록합니다.
 
 ## 왜 Vercel인가
 

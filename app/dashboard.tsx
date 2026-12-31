@@ -68,6 +68,7 @@ import {
 } from "@/components/ui/table"
 import { ConnectionsPanel } from "./connections-panel"
 import { CostBasisControl } from "./cost-basis-control"
+import { LogoutButton } from "./logout-button"
 import type { LiveHolding, PortfolioResponse } from "./live-types"
 
 type Currency = "KRW" | "USD"
@@ -1386,6 +1387,7 @@ export function Dashboard() {
           </div>
           <div className="flex items-center gap-2">
             <span className="hidden text-xs tabular-nums text-neutral-500 lg:inline">Synced {lastSync} KST</span>
+            <LogoutButton />
             <Button variant="ghost" size="icon-sm" onClick={refreshData} className="rounded-none" aria-label="Refresh data">
               <RefreshCw className={`size-4 ${refreshing ? "animate-spin" : ""}`} />
             </Button>
