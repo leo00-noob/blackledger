@@ -20,6 +20,10 @@ export async function fetchJson<T>(
   try {
     const response = await fetch(url, {
       ...init,
+      // Private signed responses must never be cached or redirected to a
+      // different host. Callers own any explicitly configured failover.
+      cache: "no-store",
+      redirect: "error",
       signal: controller.signal,
       headers: {
         Accept: "application/json",
@@ -49,18 +53,38 @@ export async function fetchJson<T>(
         record?.code == null ? undefined : String(record.code),
       );
     }
+    if (parsed === null) {
+      throw new ProviderError("거래소가 비어 있거나 올바르지 않은 JSON 응답을 반환했습니다.");
+    }
     return parsed as T;
   } catch (error) {
     if (error instanceof ProviderError) throw error;
     if (error instanceof DOMException && error.name === "AbortError") {
       throw new ProviderError("거래소 응답 시간이 초과되었습니다.", 504);
     }
-    throw new ProviderError(
-      error instanceof Error ? error.message : "거래소 연결에 실패했습니다.",
-    );
+    // Network exception messages can contain signed URLs or request details.
+    throw new ProviderError("거래소 네트워크 연결에 실패했습니다.");
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export function finiteNumber(value: unknown): number | null {
+  if ((typeof value !== "number" && typeof value !== "string") ||
+      (typeof value === "string" && !value.trim())) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function requiredNumber(value: unknown, field: string): number {
+  const parsed = finiteNumber(value);
+  if (parsed === null) throw new ProviderError(`거래소 응답의 ${field} 값을 확인할 수 없습니다.`);
+  return parsed;
+}
+
+export function requiredArray(value: unknown, field: string): unknown[] {
+  if (!Array.isArray(value)) throw new ProviderError(`거래소 응답의 ${field} 목록을 확인할 수 없습니다.`);
+  return value;
 }
 
 export function numberValue(value: unknown): number {

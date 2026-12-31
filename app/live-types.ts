@@ -43,6 +43,9 @@ export type LiveAccount = {
     spot?: boolean;
     funding?: boolean;
     derivatives?: boolean;
+    positions?: boolean;
+    valuation?: boolean;
+    walletBalances?: boolean;
   };
 };
 

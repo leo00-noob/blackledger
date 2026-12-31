@@ -216,7 +216,7 @@ test("Classic position failure is not saved as zero positions", async (t) => {
 
 test("transport failure does not trigger Classic fallback", async (t) => {
   const calls = mock(t, () => { throw new TypeError("network failure"); });
-  await assert.rejects(syncProvider("bitget", credentials), /network failure/);
+  await assert.rejects(syncProvider("bitget", credentials), /네트워크 연결에 실패/);
   assert.equal(calls.length, 1);
 });
 

@@ -21,6 +21,9 @@ import { hmac, jwtHs256 } from "@/lib/server/crypto";
 import {
   cleanProviderError,
   fetchJson,
+  finiteNumber,
+  requiredArray,
+  requiredNumber,
   numberValue,
   positive,
   ProviderError,
@@ -163,6 +166,7 @@ type BinanceFuturesData = {
   account: UnknownRecord;
   balances: UnknownRecord[];
   positions: UnknownRecord[];
+  positionsComplete: boolean;
   warnings: string[];
 };
 
@@ -181,29 +185,35 @@ function settleBinanceFuturesData(
     throw accountResult.reason;
   }
 
-  const account =
-    accountResult.status === "fulfilled" ? record(accountResult.value) : {};
-  const balances =
-    balanceResult.status === "fulfilled"
-      ? array(balanceResult.value).map(record)
-      : array(account.assets).map(record);
-  const accountPositions = array(account.positions).map(record);
-  const positions =
-    positionResult.status === "fulfilled"
-      ? array(positionResult.value).map(record)
-      : accountPositions;
+  const account = accountResult.status === "fulfilled" ? record(accountResult.value) : {};
+  const hasAccountEquity = ["totalMarginBalance", "totalWalletBalance"].some(key => finiteNumber(account[key]) !== null);
+  const rawBalances = balanceResult.status === "fulfilled" && Array.isArray(balanceResult.value)
+    ? balanceResult.value
+    : Array.isArray(account.assets) ? account.assets : null;
+  if (!hasAccountEquity && rawBalances === null) {
+    throw new ProviderError("Binance 선물 잔고 응답을 확인할 수 없습니다.");
+  }
+  const balances = (rawBalances ?? []).map(record);
+  const accountPositions = Array.isArray(account.positions) ? account.positions : null;
+  const rawPositions = positionResult.status === "fulfilled" && Array.isArray(positionResult.value)
+    ? positionResult.value : accountPositions;
+  const positionsComplete = rawPositions !== null;
+  const positions = (rawPositions ?? []).map(record);
+  for (const position of positions) {
+    const amount = requiredNumber(position.positionAmt, "Binance positionAmt");
+    const mark = finiteNumber(position.markPrice) ?? (amount ? Math.abs(numberValue(position.notional) / amount) : 0);
+    if (amount !== 0 && (!normalizedSymbol(position.symbol) || mark <= 0)) {
+      throw new ProviderError("Binance 선물 포지션 정보를 확인할 수 없습니다.");
+    }
+  }
   const warnings: string[] = [];
 
   if (accountResult.status === "rejected") {
     warnings.push("선물 계정 요약 대신 잔고와 포지션을 합산했습니다.");
   }
-  if (positionResult.status === "rejected" && !accountPositions.length) {
-    warnings.push(
-      `선물 포지션을 불러오지 못했습니다: ${cleanProviderError(positionResult.reason)}`,
-    );
-  }
+  if (!positionsComplete) warnings.push("선물 포지션을 불러오지 못했습니다.");
 
-  return { mode, transport, account, balances, positions, warnings };
+  return { mode, transport, account, balances, positions, positionsComplete, warnings };
 }
 
 async function syncBinanceFuturesRest(
@@ -317,13 +327,14 @@ async function binanceFuturesWalletFallback(
     .map(record)
     .find((wallet) => /USD.?-M Futures/i.test(text(wallet.walletName)));
   if (!futuresWallet) return null;
-  const equityUsd = numberValue(futuresWallet.balance) * btcUsd;
+  const equityUsd = requiredNumber(futuresWallet.balance, "Binance wallet balance") * btcUsd;
   return {
     mode: "USDⓈ-M",
     transport: "wallet",
     account: { totalMarginBalance: equityUsd },
     balances: [],
     positions: [],
+    positionsComplete: false,
     warnings: [
       `선물 API 접근이 차단되어 지갑 총액으로 선물 잔고만 표시했습니다. 오픈 포지션은 불러오지 못했습니다${
         binanceFuturesRelay() ? "" : " (relay/README.md의 고정 IP 중계 설정이 필요합니다)"
@@ -333,18 +344,14 @@ async function binanceFuturesWalletFallback(
 }
 
 function binanceFuturesEquityUsd(data: BinanceFuturesData): number {
-  const hasWalletTotals =
-    "totalWalletBalance" in data.account ||
-    "totalUnrealizedProfit" in data.account;
-  if (hasWalletTotals) {
-    return (
-      numberValue(data.account.totalWalletBalance) +
-      numberValue(data.account.totalUnrealizedProfit)
-    );
-  }
-  if ("totalMarginBalance" in data.account) {
-    return numberValue(data.account.totalMarginBalance);
-  }
+  const walletTotal = finiteNumber(data.account.totalWalletBalance);
+  const unrealized = finiteNumber(data.account.totalUnrealizedProfit);
+  const margin = finiteNumber(data.account.totalMarginBalance);
+  if (walletTotal !== null && unrealized !== null) return walletTotal + unrealized;
+  if (margin !== null) return margin;
+  if (walletTotal !== null) return walletTotal + (unrealized ?? data.positions.reduce(
+    (sum, position) => sum + numberValue(position.unRealizedProfit ?? position.unrealizedProfit), 0,
+  ));
 
   const walletBalanceUsd = data.balances.reduce((sum, row) => {
     const symbol = normalizedSymbol(row.asset);
@@ -431,15 +438,18 @@ async function syncBinance(
       binanceSpotSigned<UnknownRecord>(
         "/api/v3/account",
         credentials,
-      ),
-      binanceMarketData<unknown[]>("/api/v3/ticker/price"),
+      ).then(response => {
+        requiredArray(response?.balances, "Binance 현물 잔고");
+        return response;
+      }),
+      binanceMarketData<unknown[]>("/api/v3/ticker/price").then(response => requiredArray(response, "Binance 시세")),
       syncBinanceFutures(credentials),
       binanceSpotSigned<unknown[]>(
         "/sapi/v1/asset/get-funding-asset",
         credentials,
         {},
         "POST",
-      ),
+      ).then(response => requiredArray(response, "Binance Funding 잔고")),
     ]);
 
   if (spotResult.status === "rejected" && futuresResult.status === "rejected") {
@@ -470,16 +480,17 @@ async function syncBinance(
   const candidates = spotRows
     .map((row) => {
       const symbol = normalizedSymbol(row.asset);
-      const amount = positive(row.free) + positive(row.locked);
+      const amount = requiredNumber(row.free, "Binance free") + requiredNumber(row.locked, "Binance locked");
+      if (!symbol || amount < 0) throw new ProviderError("Binance 현물 잔고에 올바르지 않은 값이 있습니다.");
       const priceUsd = binancePrice(symbol, prices);
       return { row, symbol, amount, priceUsd, valueUsd: amount * priceUsd };
     })
-    .filter((item) => item.amount > 0 && (item.priceUsd > 0 || isStable(item.symbol)))
+    .filter((item) => item.amount > 0)
     .sort((a, b) => b.valueUsd - a.valueUsd);
 
   const averages = new Map<string, number>();
   const reconstructable = candidates
-    .filter((item) => !isStable(item.symbol))
+    .filter((item) => !isStable(item.symbol) && item.priceUsd > 0)
     .slice(0, 8);
   const tradeResults = await Promise.allSettled(
     reconstructable.map(async (item) => {
@@ -503,8 +514,8 @@ async function syncBinance(
       venue: "Binance",
       account: "Spot",
       amount: item.amount,
-      priceUsd: item.priceUsd || 1,
-      valueUsd: item.valueUsd || item.amount,
+      priceUsd: item.priceUsd,
+      valueUsd: item.valueUsd,
       category: isStable(item.symbol) ? "cash" : "spot",
       averageEntryUsd: averages.get(item.symbol) ?? null,
     });
@@ -514,17 +525,19 @@ async function syncBinance(
     for (const item of fundingResult.value) {
       const row = record(item);
       const symbol = normalizedSymbol(row.asset);
-      const amount =
-        positive(row.free) + positive(row.freeze) + positive(row.locked) + positive(row.withdrawing);
+      const amount = requiredNumber(row.free, "Binance Funding free") +
+        ["freeze", "locked", "withdrawing"].reduce((sum, field) => sum +
+          (row[field] == null ? 0 : requiredNumber(row[field], `Binance Funding ${field}`)), 0);
       const priceUsd = binancePrice(symbol, prices);
-      if (!amount || (!priceUsd && !isStable(symbol))) continue;
+      if (!symbol || amount < 0) throw new ProviderError("Binance Funding 잔고가 올바르지 않습니다.");
+      if (!amount) continue;
       holdings.push({
         symbol,
         venue: "Binance",
         account: "Funding",
         amount,
-        priceUsd: priceUsd || 1,
-        valueUsd: amount * (priceUsd || 1),
+        priceUsd,
+        valueUsd: amount * priceUsd,
         category: isStable(symbol) ? "cash" : "spot",
       });
     }
@@ -577,7 +590,7 @@ async function syncBinance(
     const signedAmount = numberValue(row.positionAmt);
     if (!signedAmount) continue;
     const contract = normalizedSymbol(row.symbol);
-    const markPriceUsd = numberValue(row.markPrice);
+    const markPriceUsd = finiteNumber(row.markPrice) ?? Math.abs(numberValue(row.notional) / signedAmount);
     const notionalUsd = Math.abs(numberValue(row.notional)) || Math.abs(signedAmount * markPriceUsd);
     positions.push({
       symbol: contract.replace(/(USDT|USDC)$/i, ""),
@@ -594,6 +607,8 @@ async function syncBinance(
     });
   }
 
+  const unpriced = holdings.filter(holding => holding.amount !== 0 && holding.priceUsd <= 0);
+  if (unpriced.length) warnings.push(`Binance ${unpriced.length}개 잔고의 시세를 확인할 수 없습니다. 수량은 유지됩니다.`);
   return {
     provider: "binance",
     accountNetUsd: holdings.reduce((sum, item) => sum + item.valueUsd, 0),
@@ -604,6 +619,8 @@ async function syncBinance(
       spot: spotResult.status === "fulfilled",
       funding: fundingResult.status === "fulfilled",
       derivatives: futures != null,
+      positions: futures?.positionsComplete ?? false,
+      valuation: unpriced.length === 0,
     },
     syncedAt: new Date().toISOString(),
   };
@@ -633,96 +650,111 @@ async function bybitGet<T>(
   });
 }
 
-function assertBybitResponse(response: UnknownRecord) {
-  if (numberValue(response.retCode) !== 0) {
-    throw new ProviderError(text(response.retMsg) || "Bybit 인증에 실패했습니다.");
+function assertBybitResponse(response: unknown): UnknownRecord {
+  const envelope = record(response);
+  if (finiteNumber(envelope.retCode) !== 0) {
+    throw new ProviderError(text(envelope.retMsg) ? `Bybit: ${text(envelope.retMsg)}` : "Bybit 응답의 성공 상태를 확인할 수 없습니다.", 502, text(envelope.retCode));
   }
+  return record(envelope.result);
 }
 
-async function syncBybit(
-  credentials: ProviderCredentials,
-): Promise<ProviderSnapshot> {
-  const [wallet, positionsResponse] = await Promise.all([
-    bybitGet<UnknownRecord>(
-      "/v5/account/wallet-balance",
-      credentials,
-      { accountType: "UNIFIED" },
-    ),
-    bybitGet<UnknownRecord>(
-      "/v5/position/list",
-      credentials,
-      { category: "linear", settleCoin: "USDT", limit: "200" },
-    ).catch((error) => ({ retCode: -1, retMsg: cleanProviderError(error), result: { list: [] } })),
-  ]);
-  assertBybitResponse(wallet);
+async function bybitPositions(credentials: ProviderCredentials, settleCoin: "USDT" | "USDC") {
+  const positions: NormalizedPosition[] = [];
+  const seenCursors = new Set<string>();
+  const seenPositions = new Set<string>();
+  let cursor = "";
+  // Bounded pagination: never silently accept a truncated/repeated page set.
+  for (let page = 0; page < 10; page++) {
+    const response = assertBybitResponse(await bybitGet<unknown>(
+      "/v5/position/list", credentials,
+      { category: "linear", settleCoin, limit: "200", ...(cursor ? { cursor } : {}) },
+    ));
+    for (const item of requiredArray(response.list, "Bybit 포지션")) {
+      const row = record(item);
+      const size = requiredNumber(row.size, "Bybit size");
+      if (size < 0) throw new ProviderError("Bybit 포지션 수량이 올바르지 않습니다.");
+      if (size === 0) continue;
+      const contract = normalizedSymbol(row.symbol);
+      const side = text(row.side).toLowerCase();
+      const markPriceUsd = requiredNumber(row.markPrice, "Bybit markPrice");
+      const entryPriceUsd = requiredNumber(row.avgPrice, "Bybit avgPrice");
+      if (!contract || !["buy", "sell"].includes(side) || markPriceUsd <= 0 || entryPriceUsd <= 0) {
+        throw new ProviderError("Bybit 포지션 세부 정보가 올바르지 않습니다.");
+      }
+      const key = `${contract}:${text(row.positionIdx)}:${side}`;
+      if (seenPositions.has(key)) throw new ProviderError("Bybit 포지션 페이지에 중복 항목이 있습니다.");
+      seenPositions.add(key);
+      positions.push({
+        symbol: contract.replace(/(USDT|USDC|PERP)$/i, ""),
+        contractSymbol: contract,
+        venue: "Bybit",
+        side: side === "sell" ? "SHORT" : "LONG",
+        amount: size,
+        notionalUsd: Math.abs(finiteNumber(row.positionValue) ?? size * markPriceUsd),
+        entryPriceUsd, markPriceUsd,
+        unrealizedPnlUsd: requiredNumber(row.unrealisedPnl, "Bybit unrealisedPnl"),
+        liquidationPriceUsd: numberValue(row.liqPrice),
+        leverage: numberValue(row.leverage),
+        // UTA tradeMode is deprecated and always 0. Account info is authoritative.
+        marginMode: "—",
+      });
+    }
+    if (response.nextPageCursor == null || response.nextPageCursor === "") return positions;
+    if (typeof response.nextPageCursor !== "string" || seenCursors.has(response.nextPageCursor)) {
+      throw new ProviderError("Bybit 포지션 페이지 커서가 올바르지 않습니다.");
+    }
+    cursor = response.nextPageCursor;
+    seenCursors.add(cursor);
+  }
+  throw new ProviderError("Bybit 포지션 조회 페이지 한도를 초과했습니다.");
+}
 
-  const account = record(array(record(wallet.result).list)[0]);
+async function syncBybit(credentials: ProviderCredentials): Promise<ProviderSnapshot> {
+  const [wallet, usdtPositions, usdcPositions, accountInfo] = await Promise.all([
+    bybitGet<unknown>("/v5/account/wallet-balance", credentials, { accountType: "UNIFIED" }),
+    bybitPositions(credentials, "USDT"),
+    bybitPositions(credentials, "USDC"),
+    bybitGet<unknown>("/v5/account/info", credentials)
+      .then(assertBybitResponse).catch(() => null),
+  ]);
+  const accounts = requiredArray(assertBybitResponse(wallet).list, "Bybit 계정").map(record);
+  const account = accounts.find(row => row.accountType === "UNIFIED");
+  if (!account) throw new ProviderError("Bybit UNIFIED 계정 응답을 확인할 수 없습니다.");
   const holdings: NormalizedHolding[] = [];
-  for (const item of array(account.coin)) {
+  for (const item of requiredArray(account.coin, "Bybit 자산")) {
     const row = record(item);
     const symbol = normalizedSymbol(row.coin);
-    const equity = numberValue(row.equity ?? row.walletBalance);
-    const valueUsd = numberValue(row.usdValue);
+    const equity = requiredNumber(row.equity, "Bybit equity");
+    const valueUsd = requiredNumber(row.usdValue, "Bybit usdValue");
+    if (!symbol) throw new ProviderError("Bybit 자산 종목을 확인할 수 없습니다.");
     if (!equity && !valueUsd) continue;
     holdings.push({
-      symbol,
-      venue: "Bybit",
-      account: "Unified",
-      amount: equity,
+      symbol, venue: "Bybit", account: "Unified", amount: equity,
       priceUsd: equity ? valueUsd / equity : isStable(symbol) ? 1 : 0,
-      valueUsd,
-      category: isStable(symbol) ? "collateral" : "spot",
+      valueUsd, category: isStable(symbol) ? "collateral" : "spot",
       averageEntryUsd: numberValue(row.avgPrice) || null,
     });
   }
-
-  const positions: NormalizedPosition[] = [];
-  if (numberValue(positionsResponse.retCode) === 0) {
-    for (const item of array(record(positionsResponse.result).list)) {
-      const row = record(item);
-      const size = positive(row.size);
-      if (!size) continue;
-      const contract = normalizedSymbol(row.symbol);
-      const markPriceUsd = numberValue(row.markPrice);
-      positions.push({
-        symbol: contract.replace(/(USDT|USDC)$/i, ""),
-        venue: "Bybit",
-        side: text(row.side).toLowerCase() === "sell" ? "SHORT" : "LONG",
-        amount: size,
-        notionalUsd: numberValue(row.positionValue) || size * markPriceUsd,
-        entryPriceUsd: numberValue(row.avgPrice),
-        markPriceUsd,
-        unrealizedPnlUsd: numberValue(row.unrealisedPnl),
-        liquidationPriceUsd: numberValue(row.liqPrice),
-        leverage: numberValue(row.leverage) || 1,
-        marginMode: numberValue(row.tradeMode) === 1 ? "Isolated" : "Cross",
-      });
-    }
-  }
-
-  const accountNetUsd = numberValue(account.totalEquity) || holdings.reduce((sum, item) => sum + item.valueUsd, 0);
   const holdingTotal = holdings.reduce((sum, item) => sum + item.valueUsd, 0);
-  if (accountNetUsd && Math.abs(accountNetUsd - holdingTotal) > 0.01) {
+  // Explicit zero equity is valid. Isolated margin may omit account-wide totals.
+  const accountNetUsd = finiteNumber(account.totalEquity) ?? holdingTotal;
+  if (Math.abs(accountNetUsd - holdingTotal) > 0.01) {
     holdings.push({
-      symbol: "USDT",
-      venue: "Bybit",
-      account: "Unified adjustment",
-      amount: accountNetUsd - holdingTotal,
-      priceUsd: 1,
-      valueUsd: accountNetUsd - holdingTotal,
-      category: "collateral",
+      symbol: "USDT", venue: "Bybit", account: "Unified adjustment",
+      amount: accountNetUsd - holdingTotal, priceUsd: 1,
+      valueUsd: accountNetUsd - holdingTotal, category: "collateral",
     });
   }
-
+  const modes: Record<string, string> = { ISOLATED_MARGIN: "Isolated", REGULAR_MARGIN: "Cross", PORTFOLIO_MARGIN: "Portfolio" };
+  const mode = modes[text(accountInfo?.marginMode)] ?? "—";
+  const positions = [...usdtPositions, ...usdcPositions].map(position => ({ ...position, marginMode: mode }));
+  const contracts = positions.map(position => `${position.contractSymbol}:${position.side}`);
+  if (new Set(contracts).size !== contracts.length) throw new ProviderError("Bybit 결제통화 간 중복 포지션을 확인했습니다.");
   return {
-    provider: "bybit",
-    accountNetUsd,
-    holdings,
-    positions,
-    warnings:
-      numberValue(positionsResponse.retCode) === 0
-        ? []
-        : ["선물 포지션 조회 권한이 없어 지갑 잔고만 동기화했습니다."],
+    provider: "bybit", accountNetUsd, holdings, positions,
+    warnings: ["Bybit: USDT·USDC 선물만 조회합니다. Inverse·옵션·별도 Funding 계정은 포함하지 않습니다.",
+      ...(mode === "—" && positions.length ? ["Bybit 마진 모드를 확인하지 못했습니다."] : [])],
+    coverage: { spot: true, derivatives: true, positions: true },
     syncedAt: new Date().toISOString(),
   };
 }
@@ -770,7 +802,7 @@ function assertBitgetResponse(value: unknown) {
 }
 
 function bitgetNumber(value: unknown, field: string): number {
-  if (value == null || value === "" || !Number.isFinite(Number(value))) {
+  if (finiteNumber(value) === null) {
     throw new ProviderError(`Bitget 응답의 ${field} 값을 확인할 수 없습니다.`);
   }
   return Number(value);
@@ -829,8 +861,7 @@ async function syncBitgetUnified(
   assetsResponse: UnknownRecord,
 ): Promise<ProviderSnapshot> {
   const assets = record(assetsResponse.data);
-  if (!Array.isArray(assets.assets) || !Number.isFinite(Number(assets.accountEquity)) ||
-      assets.accountEquity == null || assets.accountEquity === "") {
+  if (!Array.isArray(assets.assets) || finiteNumber(assets.accountEquity) === null) {
     throw new ProviderError("Bitget 통합 계정 자산 응답을 확인할 수 없습니다.");
   }
   // BL supports linear USDT/USDC perpetuals. Their quantity and PnL units
@@ -905,7 +936,7 @@ async function syncBitget(
   assertBitgetResponse(tickersResponse);
 
   const prices = new Map<string, { price: number; change: number }>();
-  for (const item of array(tickersResponse.data)) {
+  for (const item of requiredArray(tickersResponse.data, "Bitget 시세")) {
     const row = record(item);
     prices.set(normalizedSymbol(row.symbol), {
       price: numberValue(row.lastPr),
@@ -914,15 +945,18 @@ async function syncBitget(
   }
 
   const holdings: NormalizedHolding[] = [];
-  for (const item of array(spot.data)) {
+  for (const item of requiredArray(spot.data, "Bitget 현물 잔고")) {
     const row = record(item);
     const symbol = normalizedSymbol(row.coin);
-    const amount = positive(row.available) + positive(row.frozen) + positive(row.locked);
+    const amount = requiredNumber(row.available, "Bitget available") +
+      (row.frozen == null ? 0 : requiredNumber(row.frozen, "Bitget frozen")) +
+      (row.locked == null ? 0 : requiredNumber(row.locked, "Bitget locked"));
     const market = prices.get(`${symbol}USDT`);
     const priceUsd = isStable(symbol) ? 1 : market?.price ?? 0;
     const suppliedValue = numberValue(row.usdtValue ?? row.usdValue);
     const valueUsd = suppliedValue || amount * priceUsd;
-    if (!amount || !valueUsd) continue;
+    if (!symbol || amount < 0) throw new ProviderError("Bitget 현물 잔고가 올바르지 않습니다.");
+    if (!amount) continue;
     holdings.push({
       symbol,
       venue: "Bitget",
@@ -937,9 +971,9 @@ async function syncBitget(
   }
 
   if (text(futures.code) === "00000") {
-    for (const item of array(futures.data)) {
+    for (const item of requiredArray(futures.data, "Bitget 선물 잔고")) {
       const row = record(item);
-      const equity = numberValue(row.accountEquity ?? row.usdtEquity);
+      const equity = requiredNumber(row.accountEquity ?? row.usdtEquity, "Bitget accountEquity");
       if (!equity) continue;
       const symbol = normalizedSymbol(row.marginCoin) || "USDT";
       holdings.push({
@@ -955,13 +989,15 @@ async function syncBitget(
   }
 
   const positions = bitgetPositions(positionsResponse.data, false);
+  const unpriced = holdings.filter(holding => holding.amount !== 0 && holding.priceUsd <= 0);
 
   return {
     provider: "bitget",
     accountNetUsd: holdings.reduce((sum, item) => sum + item.valueUsd, 0),
     holdings,
     positions,
-    warnings: [],
+    warnings: unpriced.length ? [`Bitget: ${unpriced.length}개 잔고의 시세 미확인. 수량은 유지됩니다.`] : [],
+    coverage: { spot: true, derivatives: true, positions: true, valuation: unpriced.length === 0 },
     syncedAt: new Date().toISOString(),
   };
 }
@@ -994,7 +1030,7 @@ async function koreanTicker(
     const rows = await fetchJson<unknown[]>(
       `${base}/v1/ticker?markets=${encodeURIComponent(chunk.join(","))}`,
     );
-    for (const item of rows) {
+    for (const item of requiredArray(rows, "원화 시세")) {
       const row = record(item);
       result.set(normalizedSymbol(row.market), {
         priceKrw: numberValue(row.trade_price),
@@ -1015,8 +1051,9 @@ async function syncKoreanExchange(
   const accounts = await fetchJson<unknown[]>(`${base}/v1/accounts`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  const accountRows = accounts.map(record);
+  const accountRows = requiredArray(accounts, "원화 거래소 잔고").map(record);
   const markets = accountRows
+    .filter(row => requiredNumber(row.balance, "balance") + requiredNumber(row.locked, "locked") > 0)
     .map((row) => normalizedSymbol(row.currency))
     .filter((symbol) => symbol && symbol !== "KRW")
     .map((symbol) => `KRW-${symbol}`);
@@ -1027,8 +1064,9 @@ async function syncKoreanExchange(
 
   for (const row of accountRows) {
     const symbol = normalizedSymbol(row.currency);
-    const amount = positive(row.balance) + positive(row.locked);
-    if (!symbol || !amount) continue;
+    const amount = requiredNumber(row.balance, "balance") + requiredNumber(row.locked, "locked");
+    if (!symbol || amount < 0) throw new ProviderError("원화 거래소 잔고 응답이 올바르지 않습니다.");
+    if (!amount) continue;
     if (symbol === "KRW") {
       holdings.push({
         symbol,
@@ -1043,26 +1081,30 @@ async function syncKoreanExchange(
       continue;
     }
     const ticker = tickers.get(`KRW-${symbol}`);
-    if (!ticker?.priceKrw) continue;
+    const priceKrw = ticker?.priceKrw ?? 0;
     holdings.push({
       symbol,
       venue,
       account: "KRW Spot",
       amount,
-      priceUsd: ticker.priceKrw / fxKrw,
-      valueUsd: (amount * ticker.priceKrw) / fxKrw,
+      priceUsd: priceKrw / fxKrw,
+      valueUsd: (amount * priceKrw) / fxKrw,
       category: isStable(symbol) ? "cash" : "spot",
       averageEntryUsd: numberValue(row.avg_buy_price) / fxKrw || null,
-      change24Pct: ticker.change24Pct,
+      change24Pct: ticker?.change24Pct ?? null,
     });
   }
 
+  const missing = holdings.filter(holding => holding.amount > 0 && holding.priceUsd <= 0);
+  const warnings = [
+    ...(missing.length ? [`${venue}: ${missing.length}개 자산의 원화 시세를 확인할 수 없습니다. 수량은 유지됩니다.`] : []),
+    ...(!tickers.get("KRW-USDT")?.priceKrw ? ["실시간 KRW/USDT 환율을 확인하지 못해 기존 기준환율을 적용했습니다."] : []),
+  ];
   return {
     provider,
     accountNetUsd: holdings.reduce((sum, item) => sum + item.valueUsd, 0),
-    holdings,
-    positions: [],
-    warnings: [],
+    holdings, positions: [], warnings,
+    coverage: { spot: true, valuation: missing.length === 0 },
     syncedAt: new Date().toISOString(),
   };
 }
@@ -1154,7 +1196,8 @@ async function hyperEvmHoldings(address: string): Promise<{
     };
   } catch (error) {
     return {
-      holdings: [],
+      holdings: [{ symbol: "HYPE", venue: "OKX Wallet", account: `HyperEVM · ${short}`, chain: HYPEREVM_CHAIN,
+        amount, priceUsd: 0, valueUsd: 0, category: "wallet" }],
       warnings: [`${short}: HyperEVM HYPE 가격 조회 실패: ${cleanProviderError(error)}`],
       ok: true,
     };
@@ -1169,8 +1212,9 @@ async function syncOkxWallet(
     new Map(
       (Array.isArray(credentials.walletEntries) ? credentials.walletEntries : [])
         .flatMap((entry) => {
-          const address = entry.address?.trim();
-          if (!address || address.length > 128 || /\s/.test(address)) return [];
+          const rawAddress = entry.address?.trim();
+          if (!rawAddress || rawAddress.length > 128 || /\s/.test(rawAddress)) return [];
+          const address = /^0x[0-9a-fA-F]{40}$/.test(rawAddress) ? rawAddress.toLowerCase() : rawAddress;
           return (entry.chains ?? [])
             .map(String)
             .map((chain) => chain.trim())
@@ -1245,6 +1289,9 @@ async function syncOkxWallet(
             text(response.code) === "50011" ? 429 : 502,
           );
         }
+        for (const group of requiredArray(response.data, "OKX 지갑 잔고")) {
+          requiredArray(record(group).tokenAssets, "OKX 토큰 잔고");
+        }
         settled.push({ address, chains, response });
         break;
       } catch (error) {
@@ -1263,7 +1310,7 @@ async function syncOkxWallet(
 
   const successful = settled.filter((result) => result.response);
   const hyperResults = await Promise.all(hyperAddresses.map(hyperEvmHoldings));
-  if (!successful.length && !hyperResults.some((result) => result.ok)) {
+  if (settled.some(result => result.error) || hyperResults.some(result => !result.ok)) {
     throw new ProviderError(
       settled[0]?.error || hyperResults[0]?.warnings[0] || "지갑 잔고를 조회하지 못했습니다.",
     );
@@ -1275,14 +1322,22 @@ async function syncOkxWallet(
     const shortAddress = address.length > 12
       ? `${address.slice(0, 6)}…${address.slice(-4)}`
       : address;
+    const seenTokens = new Set<string>();
     for (const group of array(response.data)) {
       for (const item of array(record(group).tokenAssets)) {
         const row = record(item);
         const symbol = normalizedSymbol(row.symbol);
-        const amount = positive(row.balance);
+        if (row.isRiskToken === true || row.isRiskToken === "true") continue;
+        const amount = requiredNumber(row.balance, "OKX balance");
         const priceUsd = positive(row.tokenPrice);
-        if (!symbol || !amount || !priceUsd || row.isRiskToken === true) continue;
+        if (!symbol || amount < 0) throw new ProviderError("OKX 토큰 잔고의 형식이 올바르지 않습니다.");
+        if (!amount) continue;
         const chain = text(row.chainIndex);
+        if (!chain || !(byAddress.get(address) ?? []).includes(chain)) throw new ProviderError("OKX 응답 체인이 조회 대상과 일치하지 않습니다.");
+        const contract = text(row.tokenContractAddress);
+        const tokenKey = JSON.stringify([chain, contract ? (/^0x[0-9a-f]+$/i.test(contract) ? contract.toLowerCase() : contract) : symbol]);
+        if (seenTokens.has(tokenKey)) throw new ProviderError("OKX 토큰 잔고에 중복 항목이 있습니다.");
+        seenTokens.add(tokenKey);
         holdings.push({
           symbol,
           venue: "OKX Wallet",
@@ -1297,12 +1352,15 @@ async function syncOkxWallet(
     }
   }
 
+  const unpriced = holdings.filter(holding => holding.priceUsd <= 0);
   return {
     provider: "okx_wallet",
     accountNetUsd: holdings.reduce((sum, item) => sum + item.valueUsd, 0),
     holdings,
     positions: [],
+    coverage: { spot: true, valuation: unpriced.length === 0, walletBalances: unsupportedByAddress.size === 0 },
     warnings: [
+      ...(unpriced.length ? [`OKX Wallet: ${unpriced.length}개 잔고의 시세 미확인. 수량은 유지됩니다.`] : []),
       ...hyperResults.flatMap((result) => result.warnings),
       ...Array.from(unsupportedByAddress, ([address, chains]) =>
         `${address.slice(0, 6)}…${address.slice(-4)}: ${chains
@@ -1343,8 +1401,8 @@ async function syncArcus(credentials: ProviderCredentials): Promise<ProviderSnap
     }
     throw error;
   }
-  const equity = Number(account.equity);
-  if (!Number.isFinite(equity) || !account.address || !account.positions || typeof account.positions !== "object") {
+  const equity = finiteNumber(account.equity);
+  if (equity === null || text(account.address).toLowerCase() !== address.toLowerCase() || !account.positions || typeof account.positions !== "object" || Array.isArray(account.positions)) {
     throw new ProviderError("Arcus 계정 응답에서 평가액 또는 포지션을 확인할 수 없습니다.", 502);
   }
 
@@ -1363,9 +1421,9 @@ async function syncArcus(credentials: ProviderCredentials): Promise<ProviderSnap
         const markPrice = Number(market?.markPrice ?? market?.oraclePrice ?? position.markPrice);
         const entryPrice = Number(position.entryPrice ?? position.averageEntryPrice);
         const name = text(market?.baseAsset ?? market?.marketDisplayName);
-        if (!Number.isFinite(size) || size === 0 || !Number.isFinite(markPrice) || markPrice <= 0 || !name) {
-          warnings.push(`Arcus market ${marketId} 포지션 세부 정보를 읽을 수 없습니다.`);
-          continue;
+        if (size === 0) continue;
+        if (!Number.isFinite(size) || !Number.isFinite(markPrice) || markPrice <= 0 || !name) {
+          throw new ProviderError("Arcus 포지션 세부 정보를 읽을 수 없습니다.");
         }
         const symbol = name.replace(/-USD$/, "").toUpperCase();
         const unrealizedPnl = Number(position.unrealizedPnl ?? position.unrealizedPnlUsd);
@@ -1386,7 +1444,7 @@ async function syncArcus(credentials: ProviderCredentials): Promise<ProviderSnap
         });
       }
     } catch (error) {
-      warnings.push(`Arcus 포지션 시장 정보를 조회하지 못했습니다: ${cleanProviderError(error)}`);
+      throw new ProviderError(`Arcus 포지션 시장 정보를 조회하지 못했습니다: ${cleanProviderError(error)}`);
     }
   }
 
@@ -1409,7 +1467,7 @@ async function syncArcus(credentials: ProviderCredentials): Promise<ProviderSnap
   };
 }
 
-export async function syncProvider(
+async function readProvider(
   provider: Provider,
   credentials: ProviderCredentials,
 ): Promise<ProviderSnapshot> {
@@ -1431,6 +1489,28 @@ export async function syncProvider(
       return syncOndoPerps(credentials);
     case "entropy":
       return syncEntropy(credentials);
+  }
+}
+
+function redactProviderCredentials(message: string, credentials: ProviderCredentials): string {
+  let result = message;
+  for (const value of [credentials.apiKey, credentials.secretKey, credentials.passphrase, binanceFuturesRelay()?.token]) {
+    if (typeof value === "string" && value.trim().length >= 4) {
+      result = result.split(value.trim()).join("[redacted]");
+    }
+  }
+  return result;
+}
+
+export async function syncProvider(provider: Provider, credentials: ProviderCredentials): Promise<ProviderSnapshot> {
+  try {
+    const snapshot = await readProvider(provider, credentials);
+    return { ...snapshot, warnings: snapshot.warnings.map(warning => redactProviderCredentials(warning, credentials)) };
+  } catch (error) {
+    if (error instanceof ProviderError) {
+      throw new ProviderError(redactProviderCredentials(error.message, credentials), error.status, error.code);
+    }
+    throw new ProviderError("거래소 응답 처리에 실패했습니다.");
   }
 }
 
